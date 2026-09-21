@@ -27,6 +27,7 @@ from maintenance.views import MaintenanceRequestViewSet
 from property_calendar.views import CalendarBlockViewSet
 from accounting.views import TransactionViewSet
 from faq.views import FAQCategoryViewSet, FAQViewSet, PublicFAQViewSet
+from sitecontent.views import PublicSiteContentView, SiteContentViewSet
 from integrations.views import (
     AutomationEventViewSet,
     AutomationWebhookViewSet,
@@ -65,6 +66,7 @@ router.register(r'calendar', CalendarBlockViewSet, basename='calendar')
 router.register(r'accounting', TransactionViewSet, basename='transaction')
 router.register(r'faq/categories', FAQCategoryViewSet, basename='faq-category')
 router.register(r'faq', FAQViewSet, basename='faq')
+router.register(r'site-content', SiteContentViewSet, basename='site-content')
 router.register(r'channel-connections', ChannelConnectionViewSet, basename='channel-connection')
 router.register(r'seasonal-rates', SeasonalRateViewSet, basename='seasonal-rate')
 router.register(r'inbox-messages', InboxMessageViewSet, basename='inbox-message')
@@ -81,6 +83,7 @@ router.register(r'public/faq', PublicFAQViewSet, basename='public-faq')
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('api/public/site-content/', PublicSiteContentView.as_view(), name='public-site-content'),
     path('api/', include(router.urls)),
     path('api/', include(chatbot_urlpatterns)),
     path('api/', include('integrations.urls')),
