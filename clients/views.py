@@ -10,6 +10,11 @@ class ClientViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
     serializer_class = ClientSerializer
     permission_classes = [IsAuthenticated]
     organization_lookup = 'organization'
+    owner_lookup = 'bookings__apartment__owner'
+
+    def get_queryset(self):
+        # El filtro por propietario cruza reservas y puede repetir filas.
+        return super().get_queryset().distinct()
 
     def perform_create(self, serializer):
         client = serializer.save(organization=self.creation_organization())

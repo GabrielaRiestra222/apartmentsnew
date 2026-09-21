@@ -17,9 +17,9 @@ class ChatMessageInputSerializer(serializers.Serializer):
 
 class ChatHistoryTurnSerializer(serializers.Serializer):
     role = serializers.ChoiceField(choices=['user', 'assistant'])
-    content = serializers.CharField()
+    content = serializers.CharField(max_length=4000)
 
 
 class AdminChatMessageInputSerializer(serializers.Serializer):
     message = serializers.CharField(max_length=2000)
-    history = ChatHistoryTurnSerializer(many=True, required=False, default=list)
+    history = ChatHistoryTurnSerializer(many=True, required=False, default=list, max_length=20)

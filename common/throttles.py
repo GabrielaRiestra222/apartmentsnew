@@ -1,4 +1,4 @@
-from rest_framework.throttling import AnonRateThrottle
+from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 
 
 class ContactRateThrottle(AnonRateThrottle):
@@ -12,3 +12,7 @@ class PublicBookingRateThrottle(AnonRateThrottle):
 class PublicChatRateThrottle(AnonRateThrottle):
     # Cada mensaje cuesta una llamada a la API de Anthropic.
     rate = '30/hour'
+
+
+class AdminChatRateThrottle(UserRateThrottle):
+    rate = '60/hour'

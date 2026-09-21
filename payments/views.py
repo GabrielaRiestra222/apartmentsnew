@@ -12,4 +12,5 @@ class BookingPaymentViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     organization_lookup = 'booking__apartment__organization'
     owner_lookup = 'booking__apartment__owner'
+    organization_check = 'booking.apartment.organization_id'
     filterset_fields = ['status', 'booking']

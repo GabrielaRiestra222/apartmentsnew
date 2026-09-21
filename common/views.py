@@ -1,10 +1,11 @@
 import hmac
 import calendar as cal
 import os
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from django.db.models import Sum
+from django.utils import timezone
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -21,12 +22,13 @@ class DashboardStatsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        today = date.today()
+        today = timezone.localdate()
         current_month = today.month
         current_year = today.year
         days_in_month = cal.monthrange(current_year, current_month)[1]
         month_start = date(current_year, current_month, 1)
-        month_end = date(current_year, current_month, days_in_month)
+        # Fin exclusivo: el check-out de una reserva es el día en que ya no se pernocta.
+        month_end = date(current_year, current_month, days_in_month) + timedelta(days=1)
 
         is_owner = bool(
             request.user
@@ -103,7 +105,7 @@ class DashboardStatsView(APIView):
         total_active = properties.filter(is_active=True).count()
         bookings_this_month = bookings.filter(
             status='CONFIRMED',
-            check_in__lte=month_end,
+            check_in__lt=month_end,
             check_out__gt=month_start,
         )
         total_booked_days = 0

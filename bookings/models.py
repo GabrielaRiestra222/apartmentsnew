@@ -1,3 +1,4 @@
+from django.apps import apps
 from django.db import models
 from django.core.exceptions import ValidationError
 from decimal import Decimal
@@ -75,6 +76,10 @@ class Booking(models.Model):
         if self.check_out <= self.check_in:
             raise ValidationError("Check-out must be after check-in.")
 
+        # Una reserva cancelada no ocupa fechas, así que no tiene que competir por ellas.
+        if self.status == 'CANCELLED':
+            return
+
         overlapping = Booking.objects.filter(
             apartment=self.apartment,
             status__in=['PENDING', 'CONFIRMED'],
@@ -84,6 +89,18 @@ class Booking(models.Model):
 
         if overlapping.exists():
             raise ValidationError("This apartment is already booked for these dates.")
+
+        # Bloqueos manuales (uso propietario, mantenimiento) e importados de iCal.
+        # Su fecha final es inclusiva; los bloqueos de las propias reservas ya se
+        # comprueban arriba.
+        CalendarBlock = apps.get_model('property_calendar', 'CalendarBlock')
+        if CalendarBlock.objects.filter(
+            property_id=self.apartment_id,
+            booking__isnull=True,
+            start_date__lt=self.check_out,
+            end_date__gte=self.check_in,
+        ).exists():
+            raise ValidationError("These dates are blocked in the calendar.")
 
     @property
     def total_paid(self):

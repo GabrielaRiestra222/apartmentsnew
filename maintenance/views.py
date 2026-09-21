@@ -2,6 +2,7 @@ from rest_framework import viewsets
 from rest_framework.permissions import IsAuthenticated
 
 from common.permissions import OwnerScopedQuerysetMixin
+from common.query import int_param
 from .models import MaintenanceRequest
 from .serializers import MaintenanceRequestSerializer
 
@@ -15,7 +16,7 @@ class MaintenanceRequestViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet)
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        property_id = self.request.query_params.get('property') or self.request.query_params.get('apartment')
+        property_id = int_param(self.request, 'property', 'apartment')
         if property_id:
             queryset = queryset.filter(property_id=property_id)
         return queryset

@@ -72,6 +72,7 @@ INSTALLED_APPS = [
     'property_calendar',
     'accounting',
     'faq',
+    'sitecontent',
     'chatbot',
     'integrations',
     'common',
@@ -169,7 +170,8 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'en-us'
 
-TIME_ZONE = 'UTC'
+# El negocio opera en España: "hoy" (check-ins, panel) debe ser el día local, no el de UTC.
+TIME_ZONE = 'Europe/Madrid'
 
 USE_I18N = True
 

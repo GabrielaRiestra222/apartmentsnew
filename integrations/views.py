@@ -1,16 +1,19 @@
 import hmac
 import json
-from urllib.request import Request, urlopen
+from datetime import timedelta
+from urllib.request import Request
 from urllib.error import URLError, HTTPError
 from django.conf import settings
+from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from common.netutil import open_public_url
 from common.throttles import ContactRateThrottle, PublicBookingRateThrottle
 from common.permissions import IsStaffRole, OwnerScopedQuerysetMixin
 from property_calendar.models import CalendarBlock
@@ -54,7 +57,13 @@ class ChannelConnectionViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
         if not connection.ical_import_url:
             return Response({'detail': 'No iCal import URL configured.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        imported = import_ical_blocks(connection)
+        try:
+            imported = import_ical_blocks(connection)
+        except (URLError, HTTPError, ValueError, TimeoutError, OSError) as exc:
+            connection.status = 'ERROR'
+            connection.last_error = str(exc)[:500]
+            connection.save(update_fields=['status', 'last_error'])
+            return Response({'detail': connection.last_error}, status=status.HTTP_502_BAD_GATEWAY)
         connection.last_sync_at = timezone.now()
         connection.status = 'CONNECTED'
         connection.last_error = ''
@@ -173,13 +182,14 @@ def property_ical_export(request, pk):
             'SUMMARY:Reserved',
             'END:VEVENT',
         ])
-    blocks = property_obj.calendar_blocks.all()
+    # Las reservas ya salen arriba; aquí solo los bloqueos manuales o importados.
+    blocks = property_obj.calendar_blocks.filter(booking__isnull=True)
     for block in blocks:
         lines.extend([
             'BEGIN:VEVENT',
             f'UID:block-{block.id}@apartments-pms',
             f'DTSTART;VALUE=DATE:{block.start_date.strftime("%Y%m%d")}',
-            f'DTEND;VALUE=DATE:{block.end_date.strftime("%Y%m%d")}',
+            f'DTEND;VALUE=DATE:{(block.end_date + timedelta(days=1)).strftime("%Y%m%d")}',
             f'SUMMARY:{block.reason}',
             'END:VEVENT',
         ])
@@ -224,7 +234,7 @@ def dispatch_webhook(webhook, payload):
             'Content-Type': 'application/json',
             **({'X-Apartments-Secret': webhook.secret} if webhook.secret else {}),
         })
-        with urlopen(request, timeout=6) as response:
+        with open_public_url(request, timeout=6, allow_private=settings.DEBUG) as response:
             event.response_status = response.status
             event.response_body = response.read().decode('utf-8', errors='ignore')[:2000]
             event.status = 'SENT'
@@ -237,26 +247,28 @@ def dispatch_webhook(webhook, payload):
 
 def import_ical_blocks(connection):
     request = Request(connection.ical_import_url, headers={'User-Agent': 'ApartmentsPMS/1.0'})
-    with urlopen(request, timeout=12) as response:
+    with open_public_url(request, timeout=12, allow_private=settings.DEBUG) as response:
         content = response.read().decode('utf-8', errors='ignore')
 
-    imported = 0
-    events = content.split('BEGIN:VEVENT')[1:]
-    CalendarBlock.objects.filter(property=connection.property, reason='BOOKING', notes__icontains=f'iCal:{connection.id}').delete()
-    for raw_event in events:
+    # Se leen todos los eventos antes de tocar la base de datos: si el archivo está
+    # mal formado no se pierden los bloqueos anteriores.
+    blocks = []
+    for raw_event in content.split('BEGIN:VEVENT')[1:]:
         start = extract_ical_date(raw_event, 'DTSTART')
-        end = extract_ical_date(raw_event, 'DTEND')
+        end = extract_ical_date(raw_event, 'DTEND') or start
         if not start or not end:
             continue
-        CalendarBlock.objects.create(
-            property=connection.property,
-            start_date=start,
-            end_date=end,
-            reason='BOOKING',
-            notes=f'iCal:{connection.id}',
-        )
-        imported += 1
-    return imported
+        # En iCal DTEND es exclusivo; los bloqueos del calendario terminan en su último día.
+        blocks.append((start, max(start, end - timedelta(days=1))))
+
+    note = f'iCal:{connection.id}'
+    with transaction.atomic():
+        CalendarBlock.objects.filter(property=connection.property, reason='BOOKING', notes=note).delete()
+        CalendarBlock.objects.bulk_create([
+            CalendarBlock(property=connection.property, start_date=start, end_date=end, reason='BOOKING', notes=note)
+            for start, end in blocks
+        ])
+    return len(blocks)
 
 
 def extract_ical_date(raw_event, field):

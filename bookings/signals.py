@@ -58,30 +58,40 @@ def booking_post_save(sender, instance, created, **kwargs):
             },
         )
 
-    # Ingreso y comisión de agencia: al crear. Si se reactiva una reserva cancelada,
-    # se recuperan los movimientos anulados en lugar de duplicarlos.
-    reactivated = Transaction.objects.filter(booking=instance, is_void=True).update(is_void=False)
-    if created or (not reactivated and not Transaction.objects.filter(booking=instance).exists()):
-        Transaction.objects.create(
-            property=instance.apartment,
-            booking=instance,
-            category='INCOME',
-            subcategory='Booking payment',
-            amount=instance.total_price,
-            date=instance.check_in,
+    # Contabilidad: el ingreso (y la comisión de la agencia, si hay) se crean con la
+    # reserva y se mantienen al día cuando cambian precio, fechas, apartamento o agencia.
+    # Si la reserva estaba cancelada, los movimientos anulados se recuperan.
+    sync_transaction(
+        Transaction, instance, 'INCOME', 'Booking payment', instance.total_price,
+    )
+    if instance.agency_id:
+        commission = (
+            instance.total_price
+            * Decimal(str(instance.agency.commission_percentage))
+            / Decimal('100')
         )
+        sync_transaction(Transaction, instance, 'EXPENSE', 'Agency commission', commission)
+    else:
+        Transaction.objects.filter(
+            booking=instance, subcategory='Agency commission', is_void=False,
+        ).update(is_void=True)
 
-        if instance.agency_id:
-            commission = (
-                instance.total_price
-                * Decimal(str(instance.agency.commission_percentage))
-                / Decimal('100')
-            )
-            Transaction.objects.create(
-                property=instance.apartment,
-                booking=instance,
-                category='EXPENSE',
-                subcategory='Agency commission',
-                amount=commission,
-                date=instance.check_in,
-            )
+
+def sync_transaction(Transaction, booking, category, subcategory, amount):
+    values = {
+        'property': booking.apartment,
+        'amount': amount,
+        'date': booking.check_in,
+        'is_void': False,
+    }
+    transaction = Transaction.objects.filter(
+        booking=booking, category=category, subcategory=subcategory,
+    ).first()
+    if transaction is None:
+        Transaction.objects.create(
+            booking=booking, category=category, subcategory=subcategory, **values,
+        )
+        return
+    for field, value in values.items():
+        setattr(transaction, field, value)
+    transaction.save()

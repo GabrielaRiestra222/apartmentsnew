@@ -1,9 +1,11 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from decimal import Decimal
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
 from bookings.models import Booking
+from properties.models import Property
 from common.tenancy import default_organization
 from bookings.serializers import BookingSerializer
 from clients.models import Client
@@ -101,7 +103,7 @@ class PublicBookingSerializer(serializers.Serializer):
     property_id = serializers.IntegerField()
     guest_name = serializers.CharField(max_length=255)
     guest_email = serializers.EmailField()
-    guest_phone = serializers.CharField(max_length=40, allow_blank=True, required=False)
+    guest_phone = serializers.CharField(max_length=20, allow_blank=True, required=False)
     check_in = serializers.DateField()
     check_out = serializers.DateField()
     guests = serializers.IntegerField(min_value=1)
@@ -109,8 +111,6 @@ class PublicBookingSerializer(serializers.Serializer):
     DEPOSIT_PERCENT = Decimal('30.00')
 
     def validate(self, attrs):
-        from properties.models import Property
-
         property_obj = Property.objects.filter(
             id=attrs['property_id'], is_published=True, is_active=True,
         ).first()
@@ -120,7 +120,7 @@ class PublicBookingSerializer(serializers.Serializer):
         nights = (attrs['check_out'] - attrs['check_in']).days
         if nights <= 0:
             raise serializers.ValidationError('Check-out must be after check-in.')
-        if attrs['check_in'] < timezone.now().date():
+        if attrs['check_in'] < timezone.localdate():
             raise serializers.ValidationError({'check_in': 'Check-in cannot be in the past.'})
         if property_obj.min_nights and nights < property_obj.min_nights:
             raise serializers.ValidationError(f'Minimum stay is {property_obj.min_nights} nights.')
@@ -143,14 +143,28 @@ class PublicBookingSerializer(serializers.Serializer):
         return attrs
 
     def create(self, validated_data):
-        property_obj = validated_data['property']
+        # Bloquear la propiedad durante la comprobación evita que dos reservas
+        # simultáneas cojan las mismas fechas.
+        with transaction.atomic():
+            property_obj = Property.objects.select_for_update().get(pk=validated_data['property'].pk)
+            candidate = Booking(
+                apartment=property_obj, check_in=validated_data['check_in'],
+                check_out=validated_data['check_out'], total_price=validated_data['total'],
+            )
+            try:
+                candidate.clean()
+            except DjangoValidationError as e:
+                raise serializers.ValidationError(e.messages)
+            return self._create_booking(property_obj, validated_data)
+
+    def _create_booking(self, property_obj, validated_data):
         name_parts = validated_data['guest_name'].split(' ', 1)
         client, _ = Client.objects.get_or_create(
             email=validated_data['guest_email'],
             organization=property_obj.organization,
             defaults={
-                'first_name': name_parts[0],
-                'last_name': name_parts[1] if len(name_parts) > 1 else '',
+                'first_name': name_parts[0][:150],
+                'last_name': (name_parts[1] if len(name_parts) > 1 else '')[:150],
                 'phone': validated_data.get('guest_phone', ''),
             },
         )
@@ -170,7 +184,7 @@ class PublicBookingSerializer(serializers.Serializer):
         BookingPayment.objects.create(
             booking=booking,
             amount_due=(validated_data['total'] * self.DEPOSIT_PERCENT / Decimal('100')).quantize(Decimal('0.01')),
-            due_date=timezone.now().date(),
+            due_date=timezone.localdate(),
             notes='Señal de reserva directa',
         )
         return booking

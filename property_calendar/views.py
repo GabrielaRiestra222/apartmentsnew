@@ -1,4 +1,5 @@
 from common.permissions import OwnerScopedQuerysetMixin
+from common.query import date_param, int_param
 from rest_framework import viewsets
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
@@ -23,9 +24,9 @@ class CalendarBlockViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        property_id = self.request.query_params.get('property') or self.request.query_params.get('apartment')
-        date_from = self.request.query_params.get('date_from') or self.request.query_params.get('start')
-        date_to = self.request.query_params.get('date_to') or self.request.query_params.get('end')
+        property_id = int_param(self.request, 'property', 'apartment')
+        date_from = date_param(self.request, 'date_from', 'start')
+        date_to = date_param(self.request, 'date_to', 'end')
         if property_id:
             queryset = queryset.filter(property_id=property_id)
         if date_from:

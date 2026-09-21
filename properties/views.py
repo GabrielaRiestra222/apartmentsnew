@@ -1,4 +1,5 @@
 import uuid
+from django.db.models import Count
 from django.core.files.storage import default_storage
 from rest_framework import viewsets, mixins, status
 from rest_framework.decorators import action, api_view, permission_classes
@@ -17,7 +18,8 @@ class PropertyViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
     queryset = (
         Property.objects
         .select_related('organization', 'owner')
-        .prefetch_related('bookings', 'images', 'amenities')
+        .prefetch_related('images', 'amenities')
+        .annotate(bookings_total=Count('bookings'))
         .order_by('title')
     )
     serializer_class = PropertySerializer
@@ -90,6 +92,18 @@ def upload_property_image(request):
     return handle_property_image_upload(request)
 
 
+def sniff_image_extension(file):
+    head = file.read(12)
+    file.seek(0)
+    if head.startswith(b'\xff\xd8\xff'):
+        return 'jpg'
+    if head.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'webp'
+    return None
+
+
 def handle_property_image_upload(request):
     file = request.FILES.get('image')
     property_id = request.data.get('property_id')
@@ -110,7 +124,13 @@ def handle_property_image_upload(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    ext = file.name.split('.')[-1]
+    # La extensión sale del contenido, no del nombre que envía el cliente.
+    ext = sniff_image_extension(file)
+    if ext is None:
+        return Response({'error': 'The file is not a valid image.'}, status=status.HTTP_400_BAD_REQUEST)
+    if property_id and not str(property_id).isdigit():
+        return Response({'error': 'Invalid property id.'}, status=status.HTTP_400_BAD_REQUEST)
+
     filename = f"{uuid.uuid4()}.{ext}"
     folder = f"properties/property_{property_id}" if property_id else "properties/temp"
     path = default_storage.save(f"{folder}/{filename}", file)

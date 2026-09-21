@@ -148,7 +148,8 @@ class PropertySerializer(serializers.ModelSerializer):
         return full_name or obj.owner.username
 
     def get_bookings_count(self, obj):
-        return obj.bookings.count()
+        total = getattr(obj, 'bookings_total', None)
+        return total if total is not None else obj.bookings.count()
 
     def get_long_stay_discount_enabled(self, obj):
         return bool(first_equipment_value(obj.equipment, 'long_stay_discount_enabled', False))

@@ -43,7 +43,7 @@ class BookingSerializer(serializers.ModelSerializer):
         return obj.client_name or ''
 
     def get_pending_payments_count(self, obj):
-        return obj.payments.filter(status='PENDING').count()
+        return sum(1 for payment in obj.payments.all() if payment.status == 'PENDING')
 
     def get_price_per_night(self, obj):
         nights = max((obj.check_out - obj.check_in).days, 1)
@@ -76,6 +76,16 @@ class BookingSerializer(serializers.ModelSerializer):
             raise DRFValidationError({'apartment': 'Apartment not found.'})
         if getattr(user, 'role', None) == 'OWNER' and apartment.owner_id != user.id:
             raise DRFValidationError({'apartment': 'Apartment not found.'})
+
+    def validate_total_price(self, value):
+        if value < 0:
+            raise DRFValidationError('El precio no puede ser negativo.')
+        return value
+
+    def validate_num_guests(self, value):
+        if value < 1:
+            raise DRFValidationError('Debe haber al menos un huésped.')
+        return value
 
     def validate(self, attrs):
         # Build a temporary instance to run model-level clean()

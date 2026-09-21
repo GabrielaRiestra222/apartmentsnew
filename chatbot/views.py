@@ -1,16 +1,35 @@
-from datetime import date, timedelta
+from datetime import timedelta
 
 import anthropic
 from django.conf import settings
+from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework import status
 
+CHAT_UNAVAILABLE = 'El asistente no está disponible ahora mismo. Inténtalo de nuevo en unos minutos.'
+
+
+def ask_claude(system_prompt, messages, max_tokens):
+    """Llama al modelo. Devuelve el texto, o None si el servicio falla."""
+    try:
+        client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+        response = client.messages.create(
+            model='claude-haiku-4-5-20251001',
+            max_tokens=max_tokens,
+            system=system_prompt,
+            messages=messages,
+        )
+        return response.content[0].text
+    except (anthropic.APIError, IndexError):
+        return None
+
 from .models import ChatSession
 from .serializers import AdminChatMessageInputSerializer, ChatMessageInputSerializer
 from common.tenancy import default_organization
-from common.throttles import PublicChatRateThrottle
+from common.permissions import sees_all_organizations
+from common.throttles import AdminChatRateThrottle, PublicChatRateThrottle
 from faq.models import FAQ
 from integrations.models import InboxMessage
 from properties.models import Property
@@ -31,6 +50,13 @@ class ChatbotMessageView(APIView):
         property_id = data.get('property_id')
         session_id = data.get('session_id')
 
+        # Solo se habla de propiedades publicadas; un id inventado se ignora.
+        public_property = (
+            Property.objects.filter(pk=property_id, is_published=True, is_active=True).first()
+            if property_id else None
+        )
+        property_id = public_property.pk if public_property else None
+
         if session_id:
             session, _ = ChatSession.objects.get_or_create(
                 session_id=session_id,
@@ -40,8 +66,7 @@ class ChatbotMessageView(APIView):
             session = ChatSession.objects.create(property_id=property_id)
 
         organization_id = (
-            Property.objects.filter(pk=property_id).values_list('organization_id', flat=True).first()
-            if property_id else None
+            public_property.organization_id if public_property else None
         ) or getattr(default_organization(), 'id', None)
 
         InboxMessage.objects.create(
@@ -55,23 +80,25 @@ class ChatbotMessageView(APIView):
         )
 
         property_info = ''
-        if property_id:
-            try:
-                prop = Property.objects.get(pk=property_id)
-                property_info = (
-                    f"Property: {prop.title}\n"
-                    f"Location: {prop.location}\n"
-                    f"Price per night: {prop.price_per_night}\n"
-                    f"Max guests: {prop.max_guests}\n"
-                    f"Description: {prop.description}\n"
-                )
-                if hasattr(prop, 'check_in_time'):
-                    property_info += f"Check-in time: {prop.check_in_time}\n"
-                    property_info += f"Check-out time: {prop.check_out_time}\n"
-                if hasattr(prop, 'rules') and prop.rules:
-                    property_info += f"House rules: {prop.rules}\n"
-            except Property.DoesNotExist:
-                pass
+        if public_property:
+            prop = public_property
+            property_info = (
+                f"Property: {prop.title}\n"
+                f"Location: {prop.location}\n"
+                f"Price per night: {prop.price_per_night}\n"
+                f"Max guests: {prop.max_guests}\n"
+                f"Description: {prop.description}\n"
+                f"Check-in time: {prop.check_in_time}\n"
+                f"Check-out time: {prop.check_out_time}\n"
+            )
+            if prop.rules:
+                property_info += f"House rules: {prop.rules}\n"
+        else:
+            others = Property.objects.filter(is_published=True, is_active=True).order_by('title')[:20]
+            property_info = '\n'.join(
+                f"- {p.title} ({p.location}): {p.price_per_night}€/night, up to {p.max_guests} guests"
+                for p in others
+            )
 
         faqs = FAQ.objects.filter(is_published=True).select_related('category').order_by('order')
         faq_list = '\n'.join(
@@ -97,14 +124,11 @@ class ChatbotMessageView(APIView):
             f"FREQUENTLY ASKED QUESTIONS:\n{faq_list or 'No FAQs available.'}"
         )
 
-        client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-        ai_response = client.messages.create(
-            model='claude-haiku-4-5-20251001',
-            max_tokens=500,
-            system=system_prompt,
-            messages=[{'role': 'user', 'content': user_message}],
-        )
-        reply = ai_response.content[0].text
+        # La conversación anterior da contexto a la respuesta.
+        history = [{'role': turn['role'], 'content': turn['content']} for turn in session.messages[-10:]]
+        reply = ask_claude(system_prompt, history + [{'role': 'user', 'content': user_message}], max_tokens=500)
+        if reply is None:
+            return Response({'detail': CHAT_UNAVAILABLE}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         InboxMessage.objects.create(
             organization_id=organization_id,
@@ -120,7 +144,7 @@ class ChatbotMessageView(APIView):
         messages = list(session.messages)
         messages.append({'role': 'user', 'content': user_message})
         messages.append({'role': 'assistant', 'content': reply})
-        session.messages = messages
+        session.messages = messages[-50:]
         session.save(update_fields=['messages'])
 
         return Response({
@@ -133,6 +157,7 @@ class AdminChatbotMessageView(APIView):
     """Internal assistant for CRM staff — has access to real bookings/properties."""
 
     permission_classes = [IsAuthenticated]
+    throttle_classes = [AdminChatRateThrottle]
 
     def post(self, request):
         serializer = AdminChatMessageInputSerializer(data=request.data)
@@ -143,13 +168,20 @@ class AdminChatbotMessageView(APIView):
         user_message = data['message']
         history = data.get('history', [])
 
-        org = request.user.organization
-        properties_qs = Property.objects.all() if org is None else Property.objects.filter(organization=org)
+        user = request.user
+        org = user.organization
+        properties_qs = Property.objects.all()
+        bookings_qs = Booking.objects.all()
+        if not sees_all_organizations(user):
+            properties_qs = properties_qs.filter(organization=org)
+            bookings_qs = bookings_qs.filter(apartment__organization=org)
+        if user.role == 'OWNER' and not user.is_superuser:
+            properties_qs = properties_qs.filter(owner=user)
+            bookings_qs = bookings_qs.filter(apartment__owner=user)
         properties = properties_qs.order_by('title')
 
-        today = date.today()
+        today = timezone.localdate()
         upcoming_cutoff = today + timedelta(days=90)
-        bookings_qs = Booking.objects.all() if org is None else Booking.objects.filter(apartment__organization=org)
         bookings = (
             bookings_qs
             .filter(check_out__gte=today - timedelta(days=30), check_in__lte=upcoming_cutoff)
@@ -188,14 +220,9 @@ class AdminChatbotMessageView(APIView):
         messages = [{'role': turn['role'], 'content': turn['content']} for turn in history]
         messages.append({'role': 'user', 'content': user_message})
 
-        client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-        ai_response = client.messages.create(
-            model='claude-haiku-4-5-20251001',
-            max_tokens=700,
-            system=system_prompt,
-            messages=messages,
-        )
-        reply = ai_response.content[0].text
+        reply = ask_claude(system_prompt, messages, max_tokens=700)
+        if reply is None:
+            return Response({'detail': CHAT_UNAVAILABLE}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         return Response({'reply': reply})
 
