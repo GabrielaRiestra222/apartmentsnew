@@ -37,3 +37,8 @@ frontend/dist/
 # macOS
 .DS_Store
 .vercel
+
+# Local audit caches and delivery archives
+.ruff_cache/
+.pytest_cache/
+*.zip
