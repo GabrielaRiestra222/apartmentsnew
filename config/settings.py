@@ -238,9 +238,12 @@ CORS_ALLOWED_ORIGINS = os.environ.get(
         'http://127.0.0.1:5176'
     ),
 ).split()
-CORS_ALLOWED_ORIGIN_REGEXES = [
+# Por defecto se mantiene la regla de *.vercel.app; en producción se puede
+# cerrar definiendo la variable (vacía = solo CORS_ALLOWED_ORIGINS).
+CORS_ALLOWED_ORIGIN_REGEXES = os.environ.get(
+    'CORS_ALLOWED_ORIGIN_REGEXES',
     r'^https://.*\.vercel\.app$',
-]
+).split()
 CORS_ALLOW_CREDENTIALS = True
 
 if not DEBUG:
