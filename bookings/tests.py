@@ -4,6 +4,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from clients.models import Client
+from cleaning.models import CleaningTask
 from organizations.models import Organization
 from properties.models import Property
 from users.models import User
@@ -70,3 +71,36 @@ class BookingFilterTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual([item['id'] for item in response.data['results']], [expected.id])
+
+    def test_rescheduling_moves_pending_cleaning_without_losing_details(self):
+        booking = self.make_booking(self.apartment_1, date(2026, 8, 7))
+        task = CleaningTask.objects.get(booking=booking)
+        task.notes = 'Conservar instrucciones'
+        task.save()
+
+        booking.check_out = date(2026, 8, 11)
+        booking.apartment = self.apartment_2
+        booking.save()
+
+        task.refresh_from_db()
+        self.assertEqual(task.scheduled_date, booking.check_out)
+        self.assertEqual(task.property_id, self.apartment_2.id)
+        self.assertEqual(task.notes, 'Conservar instrucciones')
+        self.assertEqual(CleaningTask.objects.filter(booking=booking).count(), 1)
+
+    def test_rescheduling_preserves_started_and_completed_cleaning(self):
+        for status in ('IN_PROGRESS', 'DONE'):
+            with self.subTest(status=status):
+                booking = self.make_booking(self.apartment_1, date(2026, 8, 7))
+                task = CleaningTask.objects.get(booking=booking)
+                task.status = status
+                task.save()
+                original_date = task.scheduled_date
+
+                booking.check_out = date(2026, 8, 11)
+                booking.save()
+
+                task.refresh_from_db()
+                self.assertEqual(task.scheduled_date, original_date)
+                self.assertEqual(task.status, status)
+                self.assertEqual(CleaningTask.objects.filter(booking=booking).count(), 1)

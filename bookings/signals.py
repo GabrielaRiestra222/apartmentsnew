@@ -47,8 +47,12 @@ def booking_post_save(sender, instance, created, **kwargs):
         },
     )
 
-    # Limpieza: solo al confirmar (get_or_create evita duplicados).
+    # Reprogramar solo tareas pendientes; conservar el trabajo ya iniciado.
     if instance.status == 'CONFIRMED':
+        CleaningTask.objects.filter(booking=instance, status='PENDING').update(
+            property=instance.apartment,
+            scheduled_date=instance.check_out,
+        )
         CleaningTask.objects.get_or_create(
             booking=instance,
             defaults={
