@@ -9,15 +9,18 @@ from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
-from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
+from rest_framework.decorators import action, api_view, authentication_classes, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+
+import logging
 
 from common.netutil import open_public_url
 from common.throttles import ContactRateThrottle, PublicBookingRateThrottle, PublicQuoteRateThrottle
 from common.permissions import IsStaffRole, OwnerScopedQuerysetMixin
 from property_calendar.models import CalendarBlock
 from properties.models import Property
+from .stripe_checkout import create_deposit_checkout, stripe_enabled
 from .models import (
     AutomationEvent,
     AutomationWebhook,
@@ -45,6 +48,9 @@ from .serializers import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 class ChannelConnectionViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
     queryset = ChannelConnection.objects.select_related('property').order_by('property__title', 'channel')
     serializer_class = ChannelConnectionSerializer
@@ -58,18 +64,10 @@ class ChannelConnectionViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
         if not connection.ical_import_url:
             return Response({'detail': 'No iCal import URL configured.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            imported = import_ical_blocks(connection)
-        except (URLError, HTTPError, ValueError, TimeoutError, OSError) as exc:
-            connection.status = 'ERROR'
-            connection.last_error = str(exc)[:500]
-            connection.save(update_fields=['status', 'last_error'])
-            return Response({'detail': connection.last_error}, status=status.HTTP_502_BAD_GATEWAY)
-        connection.last_sync_at = timezone.now()
-        connection.status = 'CONNECTED'
-        connection.last_error = ''
-        connection.save(update_fields=['last_sync_at', 'status', 'last_error'])
-        return Response({'imported': imported})
+        ok, result = sync_connection(connection)
+        if not ok:
+            return Response({'detail': result}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response({'imported': result})
 
 
 class SeasonalRateViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
@@ -161,7 +159,14 @@ def public_booking(request):
         'check_out': str(booking.check_out),
         'total_price': str(booking.total_price),
     })
-    return Response(serializer.to_representation(booking), status=status.HTTP_201_CREATED)
+    data = serializer.to_representation(booking)
+    data['checkout_url'] = ''
+    if stripe_enabled():
+        try:
+            data['checkout_url'] = create_deposit_checkout(booking)
+        except Exception:  # Stripe caído o mal configurado: la reserva queda registrada igualmente.
+            logger.exception('No se pudo crear el Checkout de Stripe para la reserva %s', booking.id)
+    return Response(data, status=status.HTTP_201_CREATED)
 
 
 @api_view(['GET'])
@@ -193,7 +198,12 @@ def property_ical_export(request, pk):
             'END:VEVENT',
         ])
     # Las reservas ya salen arriba; aquí solo los bloqueos manuales o importados.
+    # Con ?canal=AIRBNB (o BOOKING…) no se devuelve a cada canal lo que vino de él.
     blocks = property_obj.calendar_blocks.filter(booking__isnull=True)
+    channel = (request.query_params.get('canal') or '').upper()
+    if channel:
+        own_ids = property_obj.channel_connections.filter(channel=channel).values_list('id', flat=True)
+        blocks = blocks.exclude(notes__in=[f'iCal:{pk}' for pk in own_ids])
     for block in blocks:
         lines.extend([
             'BEGIN:VEVENT',
@@ -253,6 +263,52 @@ def dispatch_webhook(webhook, payload):
         event.response_body = str(exc)
     event.save()
     return event
+
+
+def sync_connection(connection):
+    """Importa el calendario iCal de un canal y deja constancia del resultado."""
+    try:
+        imported = import_ical_blocks(connection)
+    except (URLError, HTTPError, ValueError, TimeoutError, OSError) as exc:
+        connection.status = 'ERROR'
+        connection.last_error = str(exc)[:500]
+        connection.save(update_fields=['status', 'last_error'])
+        return False, connection.last_error
+    connection.last_sync_at = timezone.now()
+    connection.status = 'CONNECTED'
+    connection.last_error = ''
+    connection.save(update_fields=['last_sync_at', 'status', 'last_error'])
+    return True, imported
+
+
+def refresh_stale_calendars(property_obj, max_age_minutes=20):
+    """Antes de presupuestar o reservar, reimporta los calendarios externos de la
+    propiedad que lleven más de `max_age_minutes` sin sincronizarse. Un fallo no
+    bloquea la web: se usan los últimos bloqueos importados."""
+    limit = timezone.now() - timedelta(minutes=max_age_minutes)
+    stale = ChannelConnection.objects.filter(property=property_obj).exclude(ical_import_url='').exclude(status='PAUSED')
+    for connection in stale:
+        if connection.last_sync_at and connection.last_sync_at > limit:
+            continue
+        sync_connection(connection)
+
+
+@api_view(['GET', 'POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def cron_sync_ical(request):
+    """Sincroniza todos los calendarios de Airbnb/Booking. Lo llama el cron de Vercel
+    con `Authorization: Bearer <CRON_SECRET>`; sin ese secreto responde 404."""
+    expected = getattr(settings, 'CRON_SECRET', '')
+    provided = request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
+    if not expected or not hmac.compare_digest(provided, expected):
+        return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+    results = []
+    connections = ChannelConnection.objects.exclude(ical_import_url='').exclude(status='PAUSED').select_related('property')
+    for connection in connections:
+        ok, result = sync_connection(connection)
+        results.append({'id': connection.id, 'property': connection.property.title, 'channel': connection.channel, 'ok': ok, 'result': result})
+    return Response({'synced': sum(r['ok'] for r in results), 'failed': sum(not r['ok'] for r in results), 'results': results})
 
 
 def import_ical_blocks(connection):

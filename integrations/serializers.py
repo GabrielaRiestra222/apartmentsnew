@@ -129,6 +129,11 @@ class PublicBookingSerializer(serializers.Serializer):
         if property_obj.max_guests and attrs['guests'] > property_obj.max_guests:
             raise serializers.ValidationError({'guests': f'Maximum {property_obj.max_guests} guests.'})
 
+        from .views import refresh_stale_calendars
+        from .stripe_checkout import release_unpaid_retry
+        refresh_stale_calendars(property_obj)
+        release_unpaid_retry(property_obj, attrs['guest_email'], attrs['check_in'], attrs['check_out'])
+
         # El precio lo fija el servidor con las tarifas de temporada; nunca se acepta el del navegador.
         total = stay_quote(property_obj, attrs['check_in'], attrs['check_out'], self.DEPOSIT_PERCENT)['total']
         candidate = Booking(
@@ -265,6 +270,8 @@ class PublicQuoteSerializer(serializers.Serializer):
             problems.append(f'La estancia mínima es de {property_obj.min_nights} noches.')
         if data.get('guests') and property_obj.max_guests and data['guests'] > property_obj.max_guests:
             problems.append(f'Capacidad máxima: {property_obj.max_guests} huéspedes.')
+        from .views import refresh_stale_calendars
+        refresh_stale_calendars(property_obj)
         candidate = Booking(apartment=property_obj, check_in=data['check_in'], check_out=data['check_out'])
         try:
             candidate.clean()
@@ -272,5 +279,6 @@ class PublicQuoteSerializer(serializers.Serializer):
             problems.extend(e.messages)
         result = stay_quote(property_obj, data['check_in'], data['check_out'], PublicBookingSerializer.DEPOSIT_PERCENT)
         result = {key: str(value) if isinstance(value, Decimal) else value for key, value in result.items()}
-        result.update(available=not problems, problems=problems, min_nights=property_obj.min_nights)
+        from .stripe_checkout import stripe_enabled
+        result.update(available=not problems, problems=problems, min_nights=property_obj.min_nights, online_payment=stripe_enabled())
         return result

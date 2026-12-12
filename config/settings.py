@@ -261,6 +261,13 @@ if not DEBUG:
 # ---------------------------------------------------------------------------
 ANTHROPIC_API_KEY = os.environ.get('ANTHROPIC_API_KEY', '')
 
+# Stripe: sin clave no se ofrece pago online (la reserva queda pendiente de pago manual).
+STRIPE_SECRET_KEY = os.environ.get('STRIPE_SECRET_KEY', '')
+STRIPE_WEBHOOK_SECRET = os.environ.get('STRIPE_WEBHOOK_SECRET', '')
+PUBLIC_SITE_URL = os.environ.get('PUBLIC_SITE_URL', 'https://apartments-landing.vercel.app').rstrip('/')
+# Secreto con el que el cron de Vercel llama a /api/system/sync-ical/.
+CRON_SECRET = os.environ.get('CRON_SECRET', '')
+
 # ---------------------------------------------------------------------------
 # MEDIA FILES
 # ---------------------------------------------------------------------------

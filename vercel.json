@@ -1,0 +1,5 @@
+{
+  "crons": [
+    { "path": "/api/system/sync-ical/", "schedule": "0 6 * * *" }
+  ]
+}

@@ -11,3 +11,4 @@ django-storages>=1.14,<2
 boto3>=1.35,<2
 redis>=5,<7
 Pillow==12.2.0
+stripe>=12,<13

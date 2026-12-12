@@ -1,4 +1,17 @@
-from django.test import TestCase
+import json
+from datetime import date, timedelta
+from decimal import Decimal
+from unittest import mock
+
+from django.core.cache import cache
+from django.test import TestCase, override_settings
+from rest_framework.test import APIClient
+
+from bookings.models import Booking
+from integrations.models import ChannelConnection, PaymentIntent
+from organizations.models import Organization
+from property_calendar.models import CalendarBlock
+from properties.models import Property
 
 
 class SeasonPricingTests(TestCase):
@@ -96,3 +109,149 @@ class StayQuoteBoundaryTests(TestCase):
         }, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertFalse(Booking.objects.exists())
+
+
+class StripeAndCalendarSyncTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.org = Organization.objects.create(name='Org', contact_email='o@example.com')
+        self.prop = Property.objects.create(
+            organization=self.org, title='Rua 141', description='x', location='Salamanca',
+            price_per_night='100.00', max_guests=2, is_active=True, is_published=True,
+        )
+        self.start = date.today() + timedelta(days=20)
+        self.end = self.start + timedelta(days=3)
+
+    def _book(self):
+        return APIClient().post('/api/public-booking/', {
+            'property_id': self.prop.id, 'guest_name': 'Ana Ruiz', 'guest_email': 'ana@example.com',
+            'check_in': str(self.start), 'check_out': str(self.end), 'guests': 2,
+        }, format='json')
+
+    # -- Stripe
+    def test_booking_without_stripe_key_has_no_checkout(self):
+        response = self._book()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['checkout_url'], '')
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_x', PUBLIC_SITE_URL='https://site.test')
+    def test_booking_opens_checkout_for_server_side_deposit(self):
+        session = mock.MagicMock(id='cs_test_1', url='https://checkout.stripe.com/c/pay/cs_test_1')
+        with mock.patch('stripe.checkout.Session.create', return_value=session) as create:
+            response = self._book()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['checkout_url'], session.url)
+        kwargs = create.call_args.kwargs
+        booking = Booking.objects.get()
+        deposit = booking.payments.get().amount_due
+        self.assertEqual(kwargs['line_items'][0]['price_data']['unit_amount'], int(deposit * 100))
+        self.assertEqual(kwargs['metadata']['booking_id'], str(booking.id))
+        self.assertTrue(kwargs['success_url'].startswith(f'https://site.test/apartments/{self.prop.id}?pago=ok'))
+        self.assertTrue(PaymentIntent.objects.filter(external_id='cs_test_1', status='PENDING').exists())
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_x')
+    def test_stripe_failure_still_records_booking(self):
+        with mock.patch('stripe.checkout.Session.create', side_effect=RuntimeError('down')):
+            response = self._book()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['checkout_url'], '')
+        self.assertEqual(Booking.objects.count(), 1)
+
+    def _webhook(self, event_type, session):
+        event = {'type': event_type, 'data': {'object': session}}
+        with mock.patch('stripe.Webhook.construct_event', return_value=event):
+            return APIClient().post('/api/payments/stripe/webhook/', data=json.dumps(event), content_type='application/json', HTTP_STRIPE_SIGNATURE='t=1,v1=x')
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_x', STRIPE_WEBHOOK_SECRET='whsec_x')
+    def test_paid_webhook_confirms_booking_once(self):
+        session = mock.MagicMock(id='cs_test_2', url='https://checkout.stripe.com/x')
+        with mock.patch('stripe.checkout.Session.create', return_value=session):
+            self._book()
+        booking = Booking.objects.get()
+        payment = booking.payments.get()
+        paid = {'id': 'cs_test_2', 'payment_status': 'paid', 'amount_total': int(payment.amount_due * 100),
+                'payment_intent': 'pi_1', 'metadata': {'booking_payment_id': str(payment.id)}}
+        self.assertEqual(self._webhook('checkout.session.completed', paid).status_code, 200)
+        self.assertEqual(self._webhook('checkout.session.completed', paid).status_code, 200)  # repetido
+        booking.refresh_from_db(); payment.refresh_from_db()
+        self.assertEqual(booking.status, 'CONFIRMED')
+        self.assertEqual(payment.status, 'PAID')
+        self.assertEqual(payment.amount_paid, payment.amount_due)
+        self.assertEqual(booking.notes.count('Señal pagada'), 1)
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_x', STRIPE_WEBHOOK_SECRET='whsec_x')
+    def test_expired_checkout_releases_dates(self):
+        session = mock.MagicMock(id='cs_test_3', url='https://checkout.stripe.com/x')
+        with mock.patch('stripe.checkout.Session.create', return_value=session):
+            self._book()
+        self._webhook('checkout.session.expired', {'id': 'cs_test_3', 'payment_status': 'unpaid'})
+        self.assertEqual(Booking.objects.get().status, 'CANCELLED')
+        again = mock.MagicMock(id='cs_test_4', url='https://checkout.stripe.com/y')
+        with mock.patch('stripe.checkout.Session.create', return_value=again):
+            self.assertEqual(self._book().status_code, 201)  # las fechas vuelven a estar libres
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_x')
+    def test_guest_can_retry_after_abandoning_payment(self):
+        first = mock.MagicMock(id='cs_a', url='https://checkout.stripe.com/a')
+        second = mock.MagicMock(id='cs_b', url='https://checkout.stripe.com/b')
+        with mock.patch('stripe.checkout.Session.create', side_effect=[first, second]), \
+                mock.patch('stripe.checkout.Session.expire') as expire:
+            self.assertEqual(self._book().status_code, 201)
+            retry = self._book()
+        self.assertEqual(retry.status_code, 201)
+        self.assertEqual(retry.data['checkout_url'], second.url)
+        expire.assert_called_once_with('cs_a')
+        self.assertEqual(sorted(Booking.objects.values_list('status', flat=True)), ['CANCELLED', 'PENDING'])
+        # Otro huésped no puede quitarle las fechas a una reserva pendiente.
+        other = APIClient().post('/api/public-booking/', {
+            'property_id': self.prop.id, 'guest_name': 'Luis', 'guest_email': 'luis@example.com',
+            'check_in': str(self.start), 'check_out': str(self.end), 'guests': 1,
+        }, format='json')
+        self.assertEqual(other.status_code, 400)
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_x', STRIPE_WEBHOOK_SECRET='whsec_x')
+    def test_webhook_rejects_bad_signature(self):
+        response = APIClient().post('/api/payments/stripe/webhook/', data='{}', content_type='application/json', HTTP_STRIPE_SIGNATURE='bad')
+        self.assertEqual(response.status_code, 400)
+
+    def test_webhook_hidden_without_configuration(self):
+        self.assertEqual(APIClient().post('/api/payments/stripe/webhook/', data='{}', content_type='application/json').status_code, 404)
+
+    # -- Calendarios de Airbnb / Booking
+    def _feed(self, body=b'BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20300110\nDTEND;VALUE=DATE:20300112\nEND:VEVENT\nEND:VCALENDAR'):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = body
+        return response
+
+    @override_settings(CRON_SECRET='cron-secret')
+    def test_cron_sync_requires_secret_and_syncs_all(self):
+        ChannelConnection.objects.create(property=self.prop, channel='AIRBNB', external_listing_id='a', ical_import_url='https://example.com/a.ics')
+        ChannelConnection.objects.create(property=self.prop, channel='BOOKING', external_listing_id='b', ical_import_url='https://example.com/b.ics', status='PAUSED')
+        self.assertEqual(APIClient().get('/api/system/sync-ical/').status_code, 404)
+        self.assertEqual(APIClient().get('/api/system/sync-ical/', HTTP_AUTHORIZATION='Bearer wrong').status_code, 404)
+        with mock.patch('integrations.views.open_public_url', return_value=self._feed()):
+            response = APIClient().get('/api/system/sync-ical/', HTTP_AUTHORIZATION='Bearer cron-secret')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((response.data['synced'], response.data['failed']), (1, 0))
+        self.assertEqual(ChannelConnection.objects.get(channel='AIRBNB').status, 'CONNECTED')
+
+    def test_quote_refreshes_stale_calendar_and_blocks_dates(self):
+        ChannelConnection.objects.create(property=self.prop, channel='AIRBNB', external_listing_id='a', ical_import_url='https://example.com/a.ics')
+        feed = f'BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:{self.start:%Y%m%d}\nDTEND;VALUE=DATE:{self.end:%Y%m%d}\nEND:VEVENT\nEND:VCALENDAR'.encode()
+        with mock.patch('integrations.views.open_public_url', return_value=self._feed(feed)) as fetch:
+            quote = APIClient().get('/api/public-quote/', {'property_id': self.prop.id, 'check_in': str(self.start), 'check_out': str(self.end)})
+            APIClient().get('/api/public-quote/', {'property_id': self.prop.id, 'check_in': str(self.start), 'check_out': str(self.end)})
+        self.assertEqual(fetch.call_count, 1)  # la segunda vez el calendario está reciente
+        self.assertFalse(quote.data['available'])
+        self.assertEqual(self._book().status_code, 400)
+
+    def test_export_skips_blocks_imported_from_same_channel(self):
+        airbnb = ChannelConnection.objects.create(property=self.prop, channel='AIRBNB', external_listing_id='a')
+        booking_com = ChannelConnection.objects.create(property=self.prop, channel='BOOKING', external_listing_id='b')
+        CalendarBlock.objects.create(property=self.prop, start_date=date(2030, 1, 1), end_date=date(2030, 1, 2), reason='BOOKING', notes=f'iCal:{airbnb.id}')
+        CalendarBlock.objects.create(property=self.prop, start_date=date(2030, 2, 1), end_date=date(2030, 2, 2), reason='BOOKING', notes=f'iCal:{booking_com.id}')
+        body = APIClient().get(f'/api/properties/{self.prop.id}/ical/?canal=airbnb').content.decode()
+        self.assertNotIn('20300101', body)
+        self.assertIn('20300201', body)
+        full = APIClient().get(f'/api/properties/{self.prop.id}/ical/').content.decode()
+        self.assertIn('20300101', full)
