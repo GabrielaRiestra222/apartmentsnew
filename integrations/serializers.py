@@ -6,6 +6,7 @@ from rest_framework import serializers
 
 from bookings.models import Booking
 from properties.models import Property
+from properties.pricing import stay_quote
 from common.tenancy import default_organization
 from bookings.serializers import BookingSerializer
 from clients.models import Client
@@ -127,8 +128,8 @@ class PublicBookingSerializer(serializers.Serializer):
         if property_obj.max_guests and attrs['guests'] > property_obj.max_guests:
             raise serializers.ValidationError({'guests': f'Maximum {property_obj.max_guests} guests.'})
 
-        # El precio lo fija el servidor; nunca se acepta el que envía el navegador.
-        total = property_obj.price_per_night * nights + (property_obj.cleaning_fee or Decimal('0'))
+        # El precio lo fija el servidor con las tarifas de temporada; nunca se acepta el del navegador.
+        total = stay_quote(property_obj, attrs['check_in'], attrs['check_out'], self.DEPOSIT_PERCENT)['total']
         candidate = Booking(
             apartment=property_obj, check_in=attrs['check_in'],
             check_out=attrs['check_out'], total_price=total,
@@ -226,3 +227,44 @@ class ContactRequestSerializer(serializers.Serializer):
             client=Client.objects.filter(email=data['email'], organization=organization).first(),
             body='\n'.join(lines) or 'Solicitud de contacto sin mensaje.',
         )
+
+
+class PublicQuoteSerializer(serializers.Serializer):
+    """Presupuesto previo a la reserva: mismas validaciones, sin crear nada."""
+    property_id = serializers.IntegerField()
+    check_in = serializers.DateField()
+    check_out = serializers.DateField()
+    guests = serializers.IntegerField(min_value=1, required=False)
+
+    def validate(self, attrs):
+        property_obj = Property.objects.filter(
+            id=attrs['property_id'], is_published=True, is_active=True,
+        ).first()
+        if property_obj is None:
+            raise serializers.ValidationError({'property_id': 'Property not available.'})
+        nights = (attrs['check_out'] - attrs['check_in']).days
+        if nights <= 0:
+            raise serializers.ValidationError('Check-out must be after check-in.')
+        if attrs['check_in'] < timezone.localdate():
+            raise serializers.ValidationError({'check_in': 'Check-in cannot be in the past.'})
+        attrs['property'] = property_obj
+        return attrs
+
+    def quote(self):
+        data = self.validated_data
+        property_obj = data['property']
+        nights = (data['check_out'] - data['check_in']).days
+        problems = []
+        if property_obj.min_nights and nights < property_obj.min_nights:
+            problems.append(f'La estancia mínima es de {property_obj.min_nights} noches.')
+        if data.get('guests') and property_obj.max_guests and data['guests'] > property_obj.max_guests:
+            problems.append(f'Capacidad máxima: {property_obj.max_guests} huéspedes.')
+        candidate = Booking(apartment=property_obj, check_in=data['check_in'], check_out=data['check_out'])
+        try:
+            candidate.clean()
+        except DjangoValidationError as e:
+            problems.extend(e.messages)
+        result = stay_quote(property_obj, data['check_in'], data['check_out'], PublicBookingSerializer.DEPOSIT_PERCENT)
+        result = {key: str(value) if isinstance(value, Decimal) else value for key, value in result.items()}
+        result.update(available=not problems, problems=problems, min_nights=property_obj.min_nights)
+        return result

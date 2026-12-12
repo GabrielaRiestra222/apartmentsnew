@@ -14,7 +14,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from common.netutil import open_public_url
-from common.throttles import ContactRateThrottle, PublicBookingRateThrottle
+from common.throttles import ContactRateThrottle, PublicBookingRateThrottle, PublicQuoteRateThrottle
 from common.permissions import IsStaffRole, OwnerScopedQuerysetMixin
 from property_calendar.models import CalendarBlock
 from properties.models import Property
@@ -34,6 +34,7 @@ from .serializers import (
     AutomationWebhookSerializer,
     ChannelConnectionSerializer,
     ContactRequestSerializer,
+    PublicQuoteSerializer,
     DynamicPricingRuleSerializer,
     GuestCheckInSerializer,
     InboxMessageSerializer,
@@ -161,6 +162,15 @@ def public_booking(request):
         'total_price': str(booking.total_price),
     })
     return Response(serializer.to_representation(booking), status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+@throttle_classes([PublicQuoteRateThrottle])
+def public_quote(request):
+    serializer = PublicQuoteSerializer(data=request.query_params)
+    serializer.is_valid(raise_exception=True)
+    return Response(serializer.quote())
 
 
 @api_view(['GET'])

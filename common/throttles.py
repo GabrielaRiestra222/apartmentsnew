@@ -16,3 +16,8 @@ class PublicChatRateThrottle(AnonRateThrottle):
 
 class AdminChatRateThrottle(UserRateThrottle):
     rate = '60/hour'
+
+
+class PublicQuoteRateThrottle(AnonRateThrottle):
+    # Presupuestos de la ficha: se piden al cambiar fechas, así que el límite es más holgado.
+    rate = '120/hour'

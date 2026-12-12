@@ -395,3 +395,22 @@ class SecurityRegressionTests(TestCase):
             self.assertEqual(client.post('/api/integrations/n8n/inbound/', {}, format='json').status_code, 403)
             ok = client.post('/api/integrations/n8n/inbound/', {}, format='json', HTTP_X_APARTMENTS_SECRET='s3cret')
             self.assertEqual(ok.status_code, 200)
+
+
+class PublicPropertyInternalNotesTests(TestCase):
+    def test_review_notes_are_not_published(self):
+        org = Organization.objects.create(name='Org')
+        Property.objects.create(
+            title='Ático', price_per_night=50, max_guests=3, organization=org,
+            is_published=True, is_active=True,
+            equipment={'warnings': ['Comprobar año de construcción'], 'kitchen': ['Horno']},
+        )
+
+        response = APIClient().get('/api/public/properties/')
+
+        self.assertEqual(response.status_code, 200)
+        item = response.json()['results'][0]
+        self.assertNotIn('warnings', item)
+        self.assertNotIn('warnings', item['equipment'])
+        self.assertNotIn('Comprobar', response.content.decode())
+        self.assertEqual(item['equipment']['kitchen'], ['Horno'])

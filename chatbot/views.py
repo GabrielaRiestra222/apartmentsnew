@@ -36,6 +36,47 @@ from properties.models import Property
 from bookings.models import Booking
 
 
+SITE_URL = 'https://apartments-landing.vercel.app'
+
+
+def _money(value):
+    return f"{value:.0f} €" if value not in (None, '') else ''
+
+
+def describe_property_for_guest(prop, today):
+    """Ficha en texto para el asistente: solo datos públicos y la ocupación futura."""
+    eq = prop.equipment or {}
+    monthly = [
+        ('15 días', eq.get('price_15_days')), ('1 mes', eq.get('price_1_month')),
+        ('2 meses', eq.get('price_2_months')), ('3-5 meses', eq.get('price_3_5_months')),
+        ('6+ meses', eq.get('price_6_months')),
+    ]
+    monthly = ', '.join(f"{label}: {value[0] if isinstance(value, list) else value} €"
+                        for label, value in monthly if value and (value[0] if isinstance(value, list) else value))
+    amenities = ', '.join(
+        item for key in ('kitchen', 'bathroom', 'other', 'outdoor', 'multimedia')
+        for item in (eq.get(key) or []) if isinstance(item, str)
+    )
+    busy = Booking.objects.filter(apartment=prop, check_out__gte=today).exclude(status='CANCELLED').order_by('check_in')
+    busy_text = '; '.join(f"{b.check_in:%d/%m/%Y}-{b.check_out:%d/%m/%Y}" for b in busy[:8]) or 'sin reservas futuras'
+    lines = [
+        f"- {prop.title} (id {prop.pk}). Ficha: {SITE_URL}/apartments/{prop.pk}",
+        f"  {prop.description or prop.location}",
+        f"  Dirección: {prop.address}. Hasta {prop.max_guests} huéspedes, {prop.rooms} dormitorio(s), {prop.bathrooms} baño(s)"
+        + (f", {prop.size_m2} m2" if getattr(prop, 'size_m2', None) else '') + '.',
+        f"  Precio base {_money(prop.price_per_night)}/noche; limpieza {_money(prop.cleaning_fee)}."
+        + (f" Estancia mínima {prop.min_nights} noches." if prop.min_nights else ''),
+    ]
+    if monthly:
+        lines.append(f"  Tarifas por estancia: {monthly}.")
+    if amenities:
+        lines.append(f"  Equipamiento: {amenities}.")
+    if prop.rules:
+        lines.append('  Normas: ' + ' '.join(prop.rules.split()))
+    lines.append(f"  Fechas ocupadas: {busy_text}.")
+    return '\n'.join(lines)
+
+
 class ChatbotMessageView(APIView):
     permission_classes = [AllowAny]
     throttle_classes = [PublicChatRateThrottle]
@@ -79,25 +120,13 @@ class ChatbotMessageView(APIView):
             external_id=f'chat-{session.session_id}-{len(session.messages)}-in',
         )
 
-        property_info = ''
+        today = timezone.localdate()
+        catalog = Property.objects.filter(is_published=True, is_active=True).order_by('title')
+        property_info = '\n'.join(describe_property_for_guest(p, today) for p in catalog)
         if public_property:
-            prop = public_property
             property_info = (
-                f"Property: {prop.title}\n"
-                f"Location: {prop.location}\n"
-                f"Price per night: {prop.price_per_night}\n"
-                f"Max guests: {prop.max_guests}\n"
-                f"Description: {prop.description}\n"
-                f"Check-in time: {prop.check_in_time}\n"
-                f"Check-out time: {prop.check_out_time}\n"
-            )
-            if prop.rules:
-                property_info += f"House rules: {prop.rules}\n"
-        else:
-            others = Property.objects.filter(is_published=True, is_active=True).order_by('title')[:20]
-            property_info = '\n'.join(
-                f"- {p.title} ({p.location}): {p.price_per_night}€/night, up to {p.max_guests} guests"
-                for p in others
+                f"El huésped está viendo ahora: {public_property.title} (id {public_property.pk}).\n\n"
+                + property_info
             )
 
         faqs = FAQ.objects.filter(is_published=True).select_related('category').order_by('order')
@@ -106,9 +135,16 @@ class ChatbotMessageView(APIView):
         )
 
         system_prompt = (
-            "You are a helpful, friendly assistant for a vacation rental company, chatting with a "
-            "prospective or current guest through a plain-text chat widget.\n"
-            "Answer questions about properties, availability, check-in, rules and policies.\n"
+            "You are the concierge of Apartments in Salamanca: tourist and mid-stay (temporada) apartments "
+            "in the historic centre of Salamanca, on Rúa Mayor and calle San Pablo, a few minutes' walk from "
+            "the Plaza Mayor, the Cathedrals and the University. You chat with prospective or current guests "
+            "through a plain-text widget on the website. Be warm and polished, like a boutique hotel concierge.\n"
+            "Your goal is to help the guest choose the right apartment and book it. When the guest gives dates "
+            "and number of guests, recommend the apartments that fit (capacity, minimum stay, not overlapping "
+            "the occupied dates listed) and give the link to their page, where they can request the booking. "
+            "Use the stay tariffs (15 days, 1 month...) for longer stays. Today is "
+            f"{timezone.localdate():%d/%m/%Y}.\n"
+            "Answer questions about properties, availability, check-in, rules, the neighbourhood and Salamanca.\n"
             "Always answer in the same language the user writes in.\n"
             "Never invent prices or dates not provided below.\n"
             "If unsure, suggest contacting the host directly — but only as a last resort, not the default answer.\n\n"

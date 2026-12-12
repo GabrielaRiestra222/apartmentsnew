@@ -265,7 +265,11 @@ class PropertySerializer(serializers.ModelSerializer):
 
 
 # Datos del CRM que viven dentro del JSON `equipment` y no deben salir a la web.
-INTERNAL_EQUIPMENT_KEYS = ('cup_number', 'cadastral_reference', 'property_registry_number', 'owner_name')
+INTERNAL_EQUIPMENT_KEYS = (
+    'cup_number', 'cadastral_reference', 'property_registry_number', 'owner_name',
+    # Notas de revisión del equipo; nunca deben verlas los huéspedes.
+    'warnings', 'warnings_text',
+)
 
 
 class PublicPropertySerializer(PropertySerializer):
@@ -286,7 +290,7 @@ class PublicPropertySerializer(PropertySerializer):
             'rental_type', 'orientation', 'viewpoint', 'windows',
             'housing_type', 'public_url', 'size_m2', 'floor',
             'construction_year', 'renovation_year', 'distribution',
-            'beds', 'equipment', 'warnings',
+            'beds', 'equipment',
             'video_url', 'virtual_tour_url', 'virtual_tour_2_url',
             'other_resources', 'chat_url', 'resources',
             'amenity_details', 'images',
