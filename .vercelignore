@@ -14,3 +14,13 @@ staticfiles/
 
 .DS_Store
 .claude/
+
+# Local assets and delivery files are not part of the Django runtime.
+fotos apas/
+frontend/
+node_modules/
+db.sqlite3
+*.zip
+*.pdf
+.venv/
+docs/pfm/

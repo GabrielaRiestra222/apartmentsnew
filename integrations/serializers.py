@@ -101,6 +101,7 @@ class AutomationEventSerializer(serializers.ModelSerializer):
 
 
 class PublicBookingSerializer(serializers.Serializer):
+    expected_total = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0'), required=False, write_only=True)
     property_id = serializers.IntegerField()
     guest_name = serializers.CharField(max_length=255)
     guest_email = serializers.EmailField()
@@ -148,6 +149,11 @@ class PublicBookingSerializer(serializers.Serializer):
         # simultáneas cojan las mismas fechas.
         with transaction.atomic():
             property_obj = Property.objects.select_for_update().get(pk=validated_data['property'].pk)
+            current_total = stay_quote(property_obj, validated_data['check_in'], validated_data['check_out'], self.DEPOSIT_PERCENT)['total']
+            expected_total = validated_data.get('expected_total')
+            if expected_total is not None and current_total != expected_total:
+                raise serializers.ValidationError({'expected_total': 'La tarifa ha cambiado. Consulta de nuevo el presupuesto antes de reservar.'})
+            validated_data['total'] = current_total
             candidate = Booking(
                 apartment=property_obj, check_in=validated_data['check_in'],
                 check_out=validated_data['check_out'], total_price=validated_data['total'],

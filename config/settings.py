@@ -31,10 +31,10 @@ SECRET_KEY = os.environ['SECRET_KEY']
 
 DEBUG = os.environ.get('DEBUG', 'False') == 'True'
 
-ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', 'localhost 127.0.0.1 .vercel.app').split()
+ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', 'localhost 127.0.0.1 apartmentsnew.vercel.app').split()
 CSRF_TRUSTED_ORIGINS = os.environ.get(
     'CSRF_TRUSTED_ORIGINS',
-    'https://*.vercel.app http://localhost:5173 http://127.0.0.1:5173 http://localhost:3000'
+    'https://apartmentsnew.vercel.app https://apartments-landing.vercel.app https://saas-property-management-dashboard.vercel.app http://localhost:5173 http://127.0.0.1:5173 http://localhost:3000'
 ).split()
 
 
@@ -231,6 +231,7 @@ SIMPLE_JWT = {
 CORS_ALLOWED_ORIGINS = os.environ.get(
     'CORS_ALLOWED_ORIGINS',
     (
+        'https://apartments-landing.vercel.app https://saas-property-management-dashboard.vercel.app '
         'http://localhost:5173 http://127.0.0.1:5173 '
         'http://localhost:3000 http://localhost:5174 '
         'http://localhost:5175 http://localhost:5176 '
@@ -238,11 +239,11 @@ CORS_ALLOWED_ORIGINS = os.environ.get(
         'http://127.0.0.1:5176'
     ),
 ).split()
-# Por defecto se mantiene la regla de *.vercel.app; en producción se puede
-# cerrar definiendo la variable (vacía = solo CORS_ALLOWED_ORIGINS).
+# Orígenes explícitos y, además, solo las vistas previas del propio equipo de Vercel
+# (para revisar cambios de la landing y el CRM antes de publicarlos).
 CORS_ALLOWED_ORIGIN_REGEXES = os.environ.get(
     'CORS_ALLOWED_ORIGIN_REGEXES',
-    r'^https://.*\.vercel\.app$',
+    r'^https://(apartments-landing|saas-property-management-dashboard)-[a-z0-9-]+-gabrielariestra222s-projects\.vercel\.app$',
 ).split()
 CORS_ALLOW_CREDENTIALS = True
 

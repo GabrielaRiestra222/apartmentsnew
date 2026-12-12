@@ -414,3 +414,38 @@ class PublicPropertyInternalNotesTests(TestCase):
         self.assertNotIn('warnings', item['equipment'])
         self.assertNotIn('Comprobar', response.content.decode())
         self.assertEqual(item['equipment']['kitchen'], ['Horno'])
+
+
+class CatalogDescriptionCommandTests(TestCase):
+    def setUp(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        org = Organization.objects.create(name='Copy review')
+        self.prop = Property.objects.create(title='Catalog test', organization=org,
+                                            description='Original', price_per_night=50, max_guests=2)
+        self.manifest = Path(self.temp.name) / 'copy.json'
+        self.manifest.write_text(json.dumps([{'id': self.prop.pk, 'title': self.prop.title,
+            'previous_description': 'Original', 'description': 'Reviewed'}]))
+
+    def test_dry_run_apply_and_rollback(self):
+        from django.core.management import call_command
+        call_command('update_catalog_descriptions', str(self.manifest), verbosity=0)
+        self.prop.refresh_from_db()
+        self.assertEqual(self.prop.description, 'Original')
+        call_command('update_catalog_descriptions', str(self.manifest), apply=True, verbosity=0)
+        self.prop.refresh_from_db()
+        self.assertEqual(self.prop.description, 'Reviewed')
+        call_command('update_catalog_descriptions', str(self.manifest), apply=True, rollback=True, verbosity=0)
+        self.prop.refresh_from_db()
+        self.assertEqual(self.prop.description, 'Original')
+
+    def test_refuses_concurrent_edits(self):
+        from django.core.management import call_command, CommandError
+        Property.objects.filter(pk=self.prop.pk).update(description='Edited by someone else')
+        with self.assertRaises(CommandError):
+            call_command('update_catalog_descriptions', str(self.manifest), apply=True, verbosity=0)
+        self.prop.refresh_from_db()
+        self.assertEqual(self.prop.description, 'Edited by someone else')

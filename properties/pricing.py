@@ -30,7 +30,7 @@ def _decimal(value):
         number = Decimal(str(value).replace(',', '.'))
     except (ArithmeticError, ValueError, TypeError):
         return None
-    return number if number > 0 else None
+    return number if number.is_finite() and number > 0 else None
 
 
 def nightly_rate(property_obj, nights):

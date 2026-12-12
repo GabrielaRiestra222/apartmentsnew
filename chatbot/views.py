@@ -226,9 +226,9 @@ class AdminChatbotMessageView(APIView):
         )
 
         properties_info = '\n'.join(
-            f"- [{p.id}] {p.title} | {p.location} | {p.price_per_night}€/noche | "
-            f"{'publicada' if p.is_published else 'borrador'} | {'activa' if p.is_active else 'inactiva'}"
-            for p in properties
+            describe_property_for_guest(prop, today)
+            + f"\n  Estado interno: {'publicada' if prop.is_published else 'borrador'}, {'activa' if prop.is_active else 'inactiva'}."
+            for prop in properties
         ) or 'No hay propiedades registradas.'
 
         bookings_info = '\n'.join(
