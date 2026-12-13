@@ -255,3 +255,99 @@ class StripeAndCalendarSyncTests(TestCase):
         self.assertIn('20300201', body)
         full = APIClient().get(f'/api/properties/{self.prop.id}/ical/').content.decode()
         self.assertIn('20300101', full)
+
+
+class ChannelReservationImportTests(TestCase):
+    """CSV de Airbnb/Booking → clientes y reservas confirmadas en el CRM."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        self.org = Organization.objects.create(name='Org', contact_email='o@example.com')
+        self.other_org = Organization.objects.create(name='Otra', contact_email='x@example.com')
+        common = dict(description='x', location='Salamanca', price_per_night='50.00', max_guests=2, is_active=True)
+        self.sp29 = Property.objects.create(organization=self.org, title='Balcones', address='Calle San Pablo, 29, 2 A, 37008 Salamanca', **common)
+        self.rua = Property.objects.create(organization=self.org, title='Mirador de la Rua', address='Calle Rua Mayor, 14, 2 A', **common)
+        self.foreign = Property.objects.create(organization=self.other_org, title='Ajeno', address='Calle San Pablo, 29, 2 A', **common)
+        user = get_user_model().objects.create_user(username='m', password='x', role='MANAGER', organization=self.org)
+        self.api = APIClient()
+        self.api.force_authenticate(user)
+        self.start = date.today() + timedelta(days=30)
+        self.end = self.start + timedelta(days=42)
+
+    def _csv(self, code='HMAAA111', listing='SP 29-2°A', status='Confirmada', phone='+34 600 111 222'):
+        return (
+            'Código de confirmación;Estado;Nombre del huésped;Contacto;Nº de adultos;Fecha de inicio;'
+            'Fecha de finalización;Anuncio;Ganancias\n'
+            f'{code};{status};António Correia;{phone};2;{self.start:%d/%m/%Y};{self.end:%d/%m/%Y};{listing};1.383,00 €\n'
+        )
+
+    def _post(self, csv_text, **extra):
+        return self.api.post('/api/channel-connections/import-reservations/', {'channel': 'AIRBNB', 'csv': csv_text, **extra}, format='json')
+
+    def test_creates_client_and_confirmed_booking_matched_by_listing_code(self):
+        ChannelConnection.objects.create(property=self.sp29, channel='AIRBNB', ical_import_url='https://a.test/x.ics')
+        connection = ChannelConnection.objects.get()
+        CalendarBlock.objects.create(property=self.sp29, start_date=self.start, end_date=self.end - timedelta(days=1),
+                                     reason='BOOKING', notes=f'iCal:{connection.id}')
+        response = self._post(self._csv())
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['summary']['created'], 1)
+        booking = Booking.objects.get()
+        self.assertEqual(booking.apartment, self.sp29)
+        self.assertEqual(booking.status, 'CONFIRMED')
+        self.assertEqual(booking.total_price, Decimal('1383.00'))
+        self.assertEqual(booking.num_guests, 2)
+        self.assertIn('[AIRBNB HMAAA111]', booking.notes)
+        self.assertEqual(booking.client.first_name, 'António')
+        self.assertEqual(booking.client.phone, '+34 600 111 222')
+        self.assertEqual(booking.source.name, 'Airbnb')
+        # El bloqueo iCal de esas fechas lo sustituye la propia reserva.
+        self.assertFalse(CalendarBlock.objects.filter(notes__startswith='iCal:').exists())
+
+    def test_reimport_updates_instead_of_duplicating_and_cancellation_frees_dates(self):
+        self._post(self._csv())
+        response = self._post(self._csv(phone='+34 600 111 222'))
+        self.assertEqual(response.data['summary']['updated'], 1)
+        self.assertEqual(Booking.objects.count(), 1)
+        response = self._post(self._csv(status='Cancelada por el huésped'))
+        self.assertEqual(response.data['summary']['cancelled'], 1)
+        self.assertEqual(Booking.objects.get().status, 'CANCELLED')
+
+    def test_dry_run_saves_nothing(self):
+        response = self._post(self._csv(), dry_run=True)
+        self.assertEqual(response.data['summary']['created'], 1)
+        self.assertEqual(Booking.objects.count(), 0)
+
+    def test_unknown_listing_is_returned_and_manual_link_is_remembered(self):
+        response = self._post(self._csv(listing='Apartamento N7 de un dormitorio'))
+        self.assertEqual(response.data['summary']['unmatched'], 1)
+        self.assertEqual(response.data['unmatched_listings'][0]['listing'], 'Apartamento N7 de un dormitorio')
+        response = self._post(self._csv(listing='Apartamento N7 de un dormitorio'),
+                              mapping={'Apartamento N7 de un dormitorio': self.rua.id})
+        self.assertEqual(response.data['summary']['created'], 1)
+        self.assertEqual(Booking.objects.get().apartment, self.rua)
+        # La segunda vez ya no hace falta enlazarlo.
+        response = self._post(self._csv(code='HMBBB222', listing='Apartamento N7 de un dormitorio'))
+        self.assertEqual(response.data['summary']['errors'], 1)  # mismas fechas: el piso ya está ocupado
+        self.assertEqual(response.data['results'][0]['property_id'], self.rua.id)
+
+    def test_cannot_import_into_another_organization(self):
+        response = self._post(self._csv(), mapping={'SP 29-2°A': self.foreign.id})
+        self.assertEqual(Booking.objects.get().apartment, self.sp29)
+
+    def test_ical_sync_skips_dates_of_imported_reservation(self):
+        from integrations.views import import_ical_blocks
+        self._post(self._csv())
+        connection = ChannelConnection.objects.create(property=self.sp29, channel='AIRBNB', ical_import_url='https://a.test/x.ics')
+        ics = (f'BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:{self.start:%Y%m%d}\nDTEND;VALUE=DATE:{self.end:%Y%m%d}\nEND:VEVENT\n'
+               f'BEGIN:VEVENT\nDTSTART;VALUE=DATE:{self.end + timedelta(days=5):%Y%m%d}\nDTEND;VALUE=DATE:{self.end + timedelta(days=9):%Y%m%d}\nEND:VEVENT\nEND:VCALENDAR')
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = ics.encode()
+        with mock.patch('integrations.views.open_public_url', return_value=response):
+            self.assertEqual(import_ical_blocks(connection), 1)
+        export = APIClient().get(f'/api/properties/{self.sp29.id}/ical/?canal=AIRBNB').content.decode()
+        self.assertNotIn('booking-', export)
+
+    def test_requires_staff(self):
+        response = APIClient().post('/api/channel-connections/import-reservations/', {'channel': 'AIRBNB', 'csv': self._csv()}, format='json')
+        self.assertIn(response.status_code, (401, 403))

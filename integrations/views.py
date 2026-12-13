@@ -17,9 +17,10 @@ import logging
 
 from common.netutil import open_public_url
 from common.throttles import ContactRateThrottle, PublicBookingRateThrottle, PublicQuoteRateThrottle
-from common.permissions import IsStaffRole, OwnerScopedQuerysetMixin
+from common.permissions import IsStaffRole, OwnerScopedQuerysetMixin, sees_all_organizations
 from property_calendar.models import CalendarBlock
 from properties.models import Property
+from .channel_import import import_reservations, parse_csv
 from .stripe_checkout import create_deposit_checkout, stripe_enabled
 from .models import (
     AutomationEvent,
@@ -68,6 +69,35 @@ class ChannelConnectionViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
         if not ok:
             return Response({'detail': result}, status=status.HTTP_502_BAD_GATEWAY)
         return Response({'imported': result})
+
+    @action(detail=False, methods=['post'], url_path='import-reservations')
+    def import_reservations(self, request):
+        """Importa un CSV de reservas del canal: huésped, contacto, fechas e importe."""
+        data = request.data
+        rows = data.get('rows')
+        if not isinstance(rows, list):
+            rows = parse_csv(data.get('csv') or '')
+        if not rows:
+            return Response({'detail': 'El archivo no tiene filas o no se reconocen las columnas.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if len(rows) > 2000:
+            return Response({'detail': 'Máximo 2000 filas por importación.'}, status=status.HTTP_400_BAD_REQUEST)
+        mapping = data.get('mapping') if isinstance(data.get('mapping'), dict) else {}
+        try:
+            result = import_reservations(
+                scoped_properties(request.user), data.get('channel'), rows, mapping,
+                dry_run=str(data.get('dry_run', '')).lower() in ('1', 'true', 'yes'),
+            )
+        except ValueError as error:
+            return Response({'detail': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(result)
+
+
+def scoped_properties(user):
+    properties = Property.objects.select_related('organization')
+    if sees_all_organizations(user):
+        return properties
+    return properties.filter(organization_id=user.organization_id)
 
 
 class SeasonalRateViewSet(OwnerScopedQuerysetMixin, viewsets.ModelViewSet):
@@ -188,6 +218,9 @@ def property_ical_export(request, pk):
         'PRODID:-//Apartments PMS//Booking Calendar//EN',
     ]
     bookings = property_obj.bookings.exclude(status='CANCELLED')
+    channel = (request.query_params.get('canal') or '').upper()
+    if channel:
+        bookings = bookings.exclude(notes__contains=f'[{channel} ')
     for booking in bookings:
         lines.extend([
             'BEGIN:VEVENT',
@@ -200,7 +233,6 @@ def property_ical_export(request, pk):
     # Las reservas ya salen arriba; aquí solo los bloqueos manuales o importados.
     # Con ?canal=AIRBNB (o BOOKING…) no se devuelve a cada canal lo que vino de él.
     blocks = property_obj.calendar_blocks.filter(booking__isnull=True)
-    channel = (request.query_params.get('canal') or '').upper()
     if channel:
         own_ids = property_obj.channel_connections.filter(channel=channel).values_list('id', flat=True)
         blocks = blocks.exclude(notes__in=[f'iCal:{pk}' for pk in own_ids])
@@ -326,6 +358,14 @@ def import_ical_blocks(connection):
             continue
         # En iCal DTEND es exclusivo; los bloqueos del calendario terminan en su último día.
         blocks.append((start, max(start, end - timedelta(days=1))))
+
+    imported = list(connection.property.bookings.exclude(status='CANCELLED').filter(
+        notes__contains=f'[{connection.channel} ',
+    ).values_list('check_in', 'check_out'))
+    blocks = [
+        (start, end) for start, end in blocks
+        if not any(check_in <= start and end < check_out for check_in, check_out in imported)
+    ]
 
     note = f'iCal:{connection.id}'
     with transaction.atomic():
