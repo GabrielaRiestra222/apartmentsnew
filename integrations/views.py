@@ -1,5 +1,6 @@
 import hmac
 import json
+import re
 from datetime import timedelta
 from urllib.request import Request
 from urllib.error import URLError, HTTPError
@@ -20,7 +21,7 @@ from common.throttles import ContactRateThrottle, PublicBookingRateThrottle, Pub
 from common.permissions import IsStaffRole, OwnerScopedQuerysetMixin, sees_all_organizations
 from property_calendar.models import CalendarBlock
 from properties.models import Property
-from .channel_import import import_reservations, parse_csv
+from .channel_import import ical_note, ical_notes_q, import_reservations, parse_csv
 from .stripe_checkout import create_deposit_checkout, stripe_enabled
 from .models import (
     AutomationEvent,
@@ -235,7 +236,7 @@ def property_ical_export(request, pk):
     blocks = property_obj.calendar_blocks.filter(booking__isnull=True)
     if channel:
         own_ids = property_obj.channel_connections.filter(channel=channel).values_list('id', flat=True)
-        blocks = blocks.exclude(notes__in=[f'iCal:{pk}' for pk in own_ids])
+        blocks = blocks.exclude(ical_notes_q(own_ids))
     for block in blocks:
         lines.extend([
             'BEGIN:VEVENT',
@@ -350,6 +351,11 @@ def import_ical_blocks(connection):
 
     # Se leen todos los eventos antes de tocar la base de datos: si el archivo está
     # mal formado no se pierden los bloqueos anteriores.
+    channel_label = dict(connection.CHANNEL_CHOICES).get(connection.channel, connection.channel.title())
+    imported = list(connection.property.bookings.exclude(status='CANCELLED').filter(
+        notes__contains=f'[{connection.channel} ',
+    ).values_list('check_in', 'check_out', 'notes'))
+
     blocks = []
     for raw_event in content.split('BEGIN:VEVENT')[1:]:
         start = extract_ical_date(raw_event, 'DTSTART')
@@ -357,24 +363,50 @@ def import_ical_blocks(connection):
         if not start or not end:
             continue
         # En iCal DTEND es exclusivo; los bloqueos del calendario terminan en su último día.
-        blocks.append((start, max(start, end - timedelta(days=1))))
+        end = max(start, end - timedelta(days=1))
+        kind, code = classify_ical_event(raw_event)
+        # Ya está en el CRM como reserva (mismo código, o las mismas fechas): no se duplica.
+        if any(
+            (code and f'[{connection.channel} {code}]' in (notes or ''))
+            or (check_in <= start and end < check_out)
+            for check_in, check_out, notes in imported
+        ):
+            continue
+        if kind == 'BLOCKED':
+            label = f'Cerrado en {channel_label}'
+        else:
+            label = f'Reserva {channel_label} {code}' if code else f'Reserva {channel_label}'
+        blocks.append((start, end, kind, ical_note(connection.id, label)))
 
-    imported = list(connection.property.bookings.exclude(status='CANCELLED').filter(
-        notes__contains=f'[{connection.channel} ',
-    ).values_list('check_in', 'check_out'))
-    blocks = [
-        (start, end) for start, end in blocks
-        if not any(check_in <= start and end < check_out for check_in, check_out in imported)
-    ]
-
-    note = f'iCal:{connection.id}'
     with transaction.atomic():
-        CalendarBlock.objects.filter(property=connection.property, reason='BOOKING', notes=note).delete()
+        CalendarBlock.objects.filter(ical_notes_q([connection.id]), property=connection.property, booking__isnull=True).delete()
         CalendarBlock.objects.bulk_create([
-            CalendarBlock(property=connection.property, start_date=start, end_date=end, reason='BOOKING', notes=note)
-            for start, end in blocks
+            CalendarBlock(property=connection.property, start_date=start, end_date=end, reason=kind, notes=note)
+            for start, end, kind, note in blocks
         ])
     return len(blocks)
+
+
+ICAL_CLOSED_WORDS = ('not available', 'no disponible', 'closed', 'cerrado', 'blocked', 'bloqueado', 'unavailable')
+ICAL_CODE = re.compile(r'\b(HM[A-Z0-9]{8})\b')
+
+
+def ical_field(raw_event, field):
+    """Valor de un campo del evento, deshaciendo el plegado de líneas de iCal."""
+    unfolded = re.sub(r'\r?\n[ \t]', '', raw_event)
+    for line in unfolded.splitlines():
+        if line.split(';', 1)[0].split(':', 1)[0] == field:
+            return line.split(':', 1)[-1].replace('\\n', '\n').replace('\\,', ',').strip()
+    return ''
+
+
+def classify_ical_event(raw_event):
+    """('BOOKING', código) si el canal lo marca como reserva; ('BLOCKED', '') si son fechas cerradas."""
+    summary = ical_field(raw_event, 'SUMMARY').lower()
+    if any(word in summary for word in ICAL_CLOSED_WORDS):
+        return 'BLOCKED', ''
+    match = ICAL_CODE.search(ical_field(raw_event, 'DESCRIPTION')) or ICAL_CODE.search(ical_field(raw_event, 'UID').upper())
+    return 'BOOKING', match.group(1) if match else ''
 
 
 def extract_ical_date(raw_event, field):

@@ -348,6 +348,26 @@ class ChannelReservationImportTests(TestCase):
         export = APIClient().get(f'/api/properties/{self.sp29.id}/ical/?canal=AIRBNB').content.decode()
         self.assertNotIn('booking-', export)
 
+    def test_ical_blocks_say_what_they_are(self):
+        from integrations.views import import_ical_blocks
+        connection = ChannelConnection.objects.create(property=self.sp29, channel='AIRBNB', ical_import_url='https://a.test/x.ics')
+        day = self.end + timedelta(days=20)
+        ics = ('BEGIN:VCALENDAR\n'
+               f'BEGIN:VEVENT\nDTSTART;VALUE=DATE:{day:%Y%m%d}\nDTEND;VALUE=DATE:{day + timedelta(days=4):%Y%m%d}\nSUMMARY:Reserved\n'
+               'DESCRIPTION:Reservation URL: https://www.airbnb.com/hosting/reservations/details/HMZZZ99999\\nPhone Num\n ber (Last 4 Digits): 1234\nEND:VEVENT\n'
+               f'BEGIN:VEVENT\nDTSTART;VALUE=DATE:{day + timedelta(days=10):%Y%m%d}\nDTEND;VALUE=DATE:{day + timedelta(days=12):%Y%m%d}\nSUMMARY:Airbnb (Not available)\nEND:VEVENT\n'
+               'END:VCALENDAR')
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = ics.encode()
+        with mock.patch('integrations.views.open_public_url', return_value=response):
+            self.assertEqual(import_ical_blocks(connection), 2)
+            self.assertEqual(import_ical_blocks(connection), 2)  # al resincronizar se reemplazan, no se duplican
+        blocks = {block.reason: block.notes for block in CalendarBlock.objects.filter(property=self.sp29, booking__isnull=True)}
+        self.assertEqual(blocks['BOOKING'], f'iCal:{connection.id} · Reserva Airbnb HMZZZ99999')
+        self.assertEqual(blocks['BLOCKED'], f'iCal:{connection.id} · Cerrado en Airbnb')
+        export = APIClient().get(f'/api/properties/{self.sp29.id}/ical/?canal=AIRBNB').content.decode()
+        self.assertNotIn('block-', export)
+
     def test_requires_staff(self):
         response = APIClient().post('/api/channel-connections/import-reservations/', {'channel': 'AIRBNB', 'csv': self._csv()}, format='json')
         self.assertIn(response.status_code, (401, 403))

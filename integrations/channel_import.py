@@ -22,6 +22,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 
 from bookings.models import Booking
 from clients.models import Client
@@ -236,12 +237,29 @@ def marker(channel, code):
     return f'[{channel} {code}]'
 
 
+def ical_note(connection_id, label=''):
+    """Nota de un bloqueo importado por iCal: `iCal:<conexión>` y, si se sabe, qué es."""
+    return f'iCal:{connection_id} · {label}' if label else f'iCal:{connection_id}'
+
+
+def ical_notes_q(connection_ids):
+    """Filtro de los bloqueos iCal de esas conexiones, con o sin etiqueta.
+
+    Se compara con «iCal:<id>» exacto o seguido de « · » para que iCal:1 no
+    arrastre los de iCal:12.
+    """
+    query = Q(pk__in=[])
+    for pk in connection_ids:
+        query |= Q(notes=f'iCal:{pk}') | Q(notes__startswith=f'iCal:{pk} · ')
+    return query
+
+
 def release_ical_blocks(property_obj, channel, check_in, check_out):
     """Quita los bloqueos iCal del canal que pisan la reserva: ahora la cubre la reserva."""
     connection_ids = property_obj.channel_connections.filter(channel=channel).values_list('id', flat=True)
     CalendarBlock.objects.filter(
+        ical_notes_q(connection_ids),
         property=property_obj, booking__isnull=True,
-        notes__in=[f'iCal:{pk}' for pk in connection_ids],
         start_date__lt=check_out, end_date__gte=check_in,
     ).delete()
 

@@ -243,7 +243,8 @@ class BackendReviewFixesTests(TestCase):
         response.__enter__.return_value.read.return_value = feed
         with mock.patch('integrations.views.open_public_url', return_value=response):
             self.assertEqual(import_ical_blocks(one), 1)
-        block = CalendarBlock.objects.get(notes=f'iCal:{one.id}')
+        from integrations.channel_import import ical_notes_q
+        block = CalendarBlock.objects.get(ical_notes_q([one.id]))
         self.assertEqual(str(block.end_date), '2030-01-11')  # DTEND exclusivo -> último día inclusivo
         self.assertTrue(CalendarBlock.objects.filter(notes=f'iCal:{ten.id}').exists())
 
@@ -252,7 +253,7 @@ class BackendReviewFixesTests(TestCase):
         with mock.patch('integrations.views.open_public_url', return_value=bad):
             with self.assertRaises(ValueError):
                 import_ical_blocks(one)
-        self.assertTrue(CalendarBlock.objects.filter(notes=f'iCal:{one.id}').exists())
+        self.assertTrue(CalendarBlock.objects.filter(ical_notes_q([one.id])).exists())
 
     def test_private_and_non_http_urls_are_rejected(self):
         from common.netutil import assert_public_http_url
