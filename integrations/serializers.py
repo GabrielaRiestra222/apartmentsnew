@@ -100,7 +100,28 @@ class AutomationEventSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
 
-class PublicBookingSerializer(serializers.Serializer):
+
+class HumanCheckMixin(serializers.Serializer):
+    """Filtro anti-bots de los formularios públicos, sin captcha que moleste al huésped.
+
+    - ``website``: campo trampa oculto; una persona nunca lo rellena.
+    - ``form_ms``: milisegundos desde que se abrió el formulario; un bot lo envía al instante.
+    """
+    website = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    form_ms = serializers.IntegerField(required=False, min_value=0, write_only=True)
+
+    MIN_FORM_MS = 2500
+    HUMAN_ERROR = 'No hemos podido verificar el envío. Espera unos segundos y vuelve a intentarlo.'
+
+    def check_human(self, attrs):
+        if attrs.pop('website', ''):
+            raise serializers.ValidationError(self.HUMAN_ERROR)
+        form_ms = attrs.pop('form_ms', None)
+        if form_ms is None or form_ms < self.MIN_FORM_MS:
+            raise serializers.ValidationError(self.HUMAN_ERROR)
+
+
+class PublicBookingSerializer(HumanCheckMixin):
     expected_total = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0'), required=False, write_only=True)
     property_id = serializers.IntegerField()
     guest_name = serializers.CharField(max_length=255)
@@ -113,6 +134,7 @@ class PublicBookingSerializer(serializers.Serializer):
     DEPOSIT_PERCENT = Decimal('30.00')
 
     def validate(self, attrs):
+        self.check_human(attrs)
         property_obj = Property.objects.filter(
             id=attrs['property_id'], is_published=True, is_active=True,
         ).first()
@@ -205,7 +227,7 @@ class PublicBookingSerializer(serializers.Serializer):
         return BookingSerializer(instance).data
 
 
-class ContactRequestSerializer(serializers.Serializer):
+class ContactRequestSerializer(HumanCheckMixin):
     """Formulario de contacto de la landing."""
     name = serializers.CharField(max_length=255)
     email = serializers.EmailField()
@@ -216,6 +238,7 @@ class ContactRequestSerializer(serializers.Serializer):
     message = serializers.CharField(max_length=2000, allow_blank=True, required=False)
 
     def validate(self, attrs):
+        self.check_human(attrs)
         check_in, check_out = attrs.get('check_in'), attrs.get('check_out')
         if check_in and check_out and check_out <= check_in:
             raise serializers.ValidationError({'check_out': 'Check-out must be after check-in.'})

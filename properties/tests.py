@@ -303,7 +303,7 @@ class SecurityRegressionTests(TestCase):
         data = {
             'property_id': self.prop.id, 'guest_name': 'Ana Gil', 'guest_email': 'ana@example.com',
             'check_in': str(self.check_in), 'check_out': str(self.check_out), 'guests': 2,
-            'total': '1.00',
+            'total': '1.00', 'form_ms': 5000,
         }
         data.update(extra)
         return data
@@ -359,7 +359,7 @@ class SecurityRegressionTests(TestCase):
     def test_contact_form_creates_inbox_message(self):
         from integrations.models import InboxMessage
         response = APIClient().post('/api/contact/', {
-            'name': 'Ana Gil', 'email': 'ana@example.com', 'guests': 2,
+            'form_ms': 5000, 'name': 'Ana Gil', 'email': 'ana@example.com', 'guests': 2,
             'check_in': str(self.check_in), 'check_out': str(self.check_out),
             'message': 'Hola',
         }, format='json')

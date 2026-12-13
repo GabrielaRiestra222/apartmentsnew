@@ -90,7 +90,7 @@ class StayQuoteBoundaryTests(TestCase):
                  'check_out': str(self.start + timedelta(days=30)), 'guests': 2}
         quote = client.get('/api/public-quote/', dates).json()
         response = client.post('/api/public-booking/', {
-            **dates, 'guest_name': 'Prueba Reserva', 'guest_email': 'prueba@example.com',
+            **dates, 'form_ms': 5000, 'guest_name': 'Prueba Reserva', 'guest_email': 'prueba@example.com',
             'expected_total': quote['total'], 'total_price': '1.00',
         }, format='json')
         self.assertEqual(response.status_code, 201, response.data)
@@ -102,7 +102,7 @@ class StayQuoteBoundaryTests(TestCase):
         from rest_framework.test import APIClient
         from bookings.models import Booking
         response = APIClient().post('/api/public-booking/', {
-            'property_id': self.prop.id, 'check_in': str(self.start),
+            'form_ms': 5000, 'property_id': self.prop.id, 'check_in': str(self.start),
             'check_out': str(self.start + timedelta(days=30)), 'guests': 2,
             'guest_name': 'Prueba Reserva', 'guest_email': 'prueba@example.com',
             'expected_total': '1.00',
@@ -124,7 +124,7 @@ class StripeAndCalendarSyncTests(TestCase):
 
     def _book(self):
         return APIClient().post('/api/public-booking/', {
-            'property_id': self.prop.id, 'guest_name': 'Ana Ruiz', 'guest_email': 'ana@example.com',
+            'form_ms': 5000, 'property_id': self.prop.id, 'guest_name': 'Ana Ruiz', 'guest_email': 'ana@example.com',
             'check_in': str(self.start), 'check_out': str(self.end), 'guests': 2,
         }, format='json')
 
@@ -204,7 +204,7 @@ class StripeAndCalendarSyncTests(TestCase):
         self.assertEqual(sorted(Booking.objects.values_list('status', flat=True)), ['CANCELLED', 'PENDING'])
         # Otro huésped no puede quitarle las fechas a una reserva pendiente.
         other = APIClient().post('/api/public-booking/', {
-            'property_id': self.prop.id, 'guest_name': 'Luis', 'guest_email': 'luis@example.com',
+            'form_ms': 5000, 'property_id': self.prop.id, 'guest_name': 'Luis', 'guest_email': 'luis@example.com',
             'check_in': str(self.start), 'check_out': str(self.end), 'guests': 1,
         }, format='json')
         self.assertEqual(other.status_code, 400)
@@ -351,3 +351,35 @@ class ChannelReservationImportTests(TestCase):
     def test_requires_staff(self):
         response = APIClient().post('/api/channel-connections/import-reservations/', {'channel': 'AIRBNB', 'csv': self._csv()}, format='json')
         self.assertIn(response.status_code, (401, 403))
+
+
+class PublicFormBotTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        org = Organization.objects.create(name='Org', contact_email='o@example.com')
+        self.prop = Property.objects.create(
+            organization=org, title='Rua', description='x', location='Salamanca',
+            price_per_night='100.00', max_guests=2, is_active=True, is_published=True,
+        )
+        start = date.today() + timedelta(days=20)
+        self.payload = {'property_id': self.prop.id, 'guest_name': 'Ana', 'guest_email': 'ana@example.com',
+                        'check_in': str(start), 'check_out': str(start + timedelta(days=3)), 'guests': 1}
+
+    def test_honeypot_blocks_booking(self):
+        response = APIClient().post('/api/public-booking/', {**self.payload, 'form_ms': 9000, 'website': 'spam.biz'}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Booking.objects.count(), 0)
+
+    def test_instant_or_missing_timing_blocks_booking(self):
+        for extra in ({}, {'form_ms': 300}):
+            response = APIClient().post('/api/public-booking/', {**self.payload, **extra}, format='json')
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(Booking.objects.count(), 0)
+
+    def test_human_booking_passes(self):
+        response = APIClient().post('/api/public-booking/', {**self.payload, 'form_ms': 8000, 'website': ''}, format='json')
+        self.assertEqual(response.status_code, 201)
+
+    def test_contact_form_is_protected_too(self):
+        response = APIClient().post('/api/contact/', {'name': 'Bot', 'email': 'b@example.com', 'website': 'x', 'form_ms': 9000}, format='json')
+        self.assertEqual(response.status_code, 400)
