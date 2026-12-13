@@ -396,3 +396,11 @@ class BookingDeletionFreesDatesTests(TestCase):
         self.assertTrue(CalendarBlock.objects.filter(property=prop).exists())
         booking.delete()
         self.assertFalse(CalendarBlock.objects.filter(property=prop).exists())
+
+
+class PublicThrottleScopeTests(TestCase):
+    def test_public_throttles_do_not_share_a_counter(self):
+        from common.throttles import ContactRateThrottle, PublicBookingRateThrottle, PublicChatRateThrottle, PublicQuoteRateThrottle
+        scopes = {cls.scope for cls in (ContactRateThrottle, PublicBookingRateThrottle, PublicChatRateThrottle, PublicQuoteRateThrottle)}
+        self.assertEqual(len(scopes), 4)
+        self.assertNotIn('anon', scopes)

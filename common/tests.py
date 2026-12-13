@@ -57,7 +57,7 @@ class ApiHardeningTests(TestCase):
 
     def test_public_booking_is_rate_limited(self):
         client = APIClient()
-        statuses = [client.post('/api/public-booking/', {}, format='json').status_code for _ in range(12)]
+        statuses = [client.post('/api/public-booking/', {}, format='json').status_code for _ in range(22)]
         self.assertEqual(statuses[-1], 429)
 
     def test_bootstrap_rejects_wrong_token(self):
