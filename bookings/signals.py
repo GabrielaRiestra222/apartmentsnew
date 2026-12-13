@@ -1,5 +1,5 @@
 from decimal import Decimal
-from django.db.models.signals import post_save
+from django.db.models.signals import post_save, pre_delete
 from django.dispatch import receiver
 from django.apps import apps
 
@@ -99,3 +99,11 @@ def sync_transaction(Transaction, booking, category, subcategory, amount):
     for field, value in values.items():
         setattr(transaction, field, value)
     transaction.save()
+
+
+@receiver(pre_delete, sender='bookings.Booking')
+def booking_pre_delete(sender, instance, **kwargs):
+    # Al borrar una reserva se borra su bloqueo: si no, el bloqueo quedaría huérfano
+    # (la relación es SET_NULL) y seguiría ocupando esas fechas como un bloqueo manual.
+    CalendarBlock = apps.get_model('property_calendar', 'CalendarBlock')
+    CalendarBlock.objects.filter(booking=instance).delete()

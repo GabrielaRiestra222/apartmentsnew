@@ -383,3 +383,16 @@ class PublicFormBotTests(TestCase):
     def test_contact_form_is_protected_too(self):
         response = APIClient().post('/api/contact/', {'name': 'Bot', 'email': 'b@example.com', 'website': 'x', 'form_ms': 9000}, format='json')
         self.assertEqual(response.status_code, 400)
+
+
+class BookingDeletionFreesDatesTests(TestCase):
+    def test_deleting_booking_removes_its_calendar_block(self):
+        org = Organization.objects.create(name='Org', contact_email='o@example.com')
+        prop = Property.objects.create(organization=org, title='P', description='x', location='S',
+                                       price_per_night='50.00', max_guests=2, is_active=True)
+        start = date.today() + timedelta(days=10)
+        booking = Booking.objects.create(apartment=prop, check_in=start, check_out=start + timedelta(days=5),
+                                         total_price='100.00', status='CONFIRMED')
+        self.assertTrue(CalendarBlock.objects.filter(property=prop).exists())
+        booking.delete()
+        self.assertFalse(CalendarBlock.objects.filter(property=prop).exists())

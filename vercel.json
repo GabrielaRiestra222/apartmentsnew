@@ -1,5 +1,13 @@
 {
   "crons": [
-    { "path": "/api/system/sync-ical/", "schedule": "0 6 * * *" }
-  ]
+    {
+      "path": "/api/system/sync-ical/",
+      "schedule": "0 6 * * *"
+    }
+  ],
+  "git": {
+    "deploymentEnabled": {
+      "rediseno-lujo": false
+    }
+  }
 }
