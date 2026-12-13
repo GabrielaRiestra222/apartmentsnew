@@ -37,6 +37,15 @@ def _stripe():
     return stripe
 
 
+def _apartment_photo(apartment):
+    """Foto principal del piso para la pasarela (Stripe solo acepta URLs https públicas)."""
+    image = apartment.images.order_by('-is_main', 'order', 'id').first()
+    url = image.image if image else ''
+    if url.startswith('/'):
+        url = settings.PUBLIC_SITE_URL.rstrip('/') + url
+    return [url] if url.startswith('https://') and len(url) <= 2048 else []
+
+
 def create_deposit_checkout(booking):
     """Crea la sesión de Checkout de la señal. Devuelve la URL o '' si no se pudo."""
     from .models import PaymentIntent
@@ -59,6 +68,7 @@ def create_deposit_checkout(booking):
                 'product_data': {
                     'name': f'Señal de reserva · {booking.apartment.title}',
                     'description': f'Del {booking.check_in:%d/%m/%Y} al {booking.check_out:%d/%m/%Y} · Reserva #{booking.id}',
+                    'images': _apartment_photo(booking.apartment),
                 },
             },
         }],
@@ -68,6 +78,11 @@ def create_deposit_checkout(booking):
         cancel_url=f'{page}?pago=cancelado&reserva={booking.id}',
         expires_at=int((timezone.now() + timedelta(minutes=CHECKOUT_MINUTES)).timestamp()),
         locale='es',
+        submit_type='book',
+        custom_text={
+            'submit': {'message': 'Pagas ahora solo la señal; el resto se abona a la llegada. '
+                                  'Te escribiremos en persona para darte la bienvenida.'},
+        },
     )
     PaymentIntent.objects.create(
         booking=booking, provider='STRIPE', amount=payment.amount_due, currency='EUR',
